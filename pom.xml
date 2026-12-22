@@ -672,7 +672,6 @@
       <id>snapshots</id>
       <properties>
         <maven.javadoc.skip>false</maven.javadoc.skip>
-        <gpg.skip>false</gpg.skip>
       </properties>
     </profile>
     <profile>
