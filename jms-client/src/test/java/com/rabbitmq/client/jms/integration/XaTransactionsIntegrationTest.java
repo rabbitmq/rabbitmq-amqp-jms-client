@@ -18,6 +18,7 @@ package com.rabbitmq.client.jms.integration;
 
 import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -71,6 +72,7 @@ import com.rabbitmq.client.jms.test.testpeer.matchers.AcceptedMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.AttachMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.CoordinatorMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.ModifiedMatcher;
+import com.rabbitmq.client.jms.test.testpeer.matchers.ReleasedMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.TransactionalStateMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.sections.MessageAnnotationsSectionMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.sections.MessageHeaderSectionMatcher;
@@ -601,6 +603,56 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectClose();
             connection.close();
             assertXaError(XAException.XAER_RMFAIL, () -> resource.recover(XAResource.TMSTARTRSCAN));
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testSessionCloseInBranchReleasesPrefetchedMessages() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer()) {
+            Xid xid = new TestXid(1);
+
+            JmsXAConnection connection = createXAConnection(testPeer, "jms.prefetchPolicy.all=10");
+            connection.start();
+
+            testPeer.expectBegin();
+            XASession session = connection.createXASession();
+            XAResource resource = session.getXAResource();
+
+            expectXaCoordinatorAttach(testPeer);
+            expectXaDeclare(testPeer, xid, TXN_ID_1);
+            resource.start(xid, XAResource.TMNOFLAGS);
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 2);
+            TransactionalStateMatcher acceptedInBranch = new TransactionalStateMatcher()
+                .withTxnId(equalTo(TXN_ID_1)).withOutcome(new AcceptedMatcher());
+            testPeer.expectDisposition(false, acceptedInBranch);
+            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
+            assertNotNull(consumer.receive(3000));
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            testPeer.expectLinkFlow(true, true, greaterThan(UnsignedInteger.ZERO));
+            testPeer.expectDisposition(true, new ReleasedMatcher());
+            session.close();
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            resource.end(xid, XAResource.TMSUCCESS);
+            expectXaControl(testPeer, XA_PREPARE, TXN_ID_1, new Accepted());
+            testPeer.expectDisposition(true, acceptedInBranch);
+            testPeer.expectDetach(true, true, true);
+            testPeer.expectEnd();
+            assertEquals(XAResource.XA_OK, resource.prepare(xid));
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            expectXaCoordinatorAttach(testPeer);
+            expectXaControl(testPeer, XA_COMMIT, xid(xid), new Accepted());
+            resource.commit(xid, false);
+
+            testPeer.expectClose();
+            connection.close();
+
             testPeer.waitForAllHandlersToComplete(1000);
         }
     }

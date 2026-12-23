@@ -874,6 +874,12 @@ public class JmsSession implements AutoCloseable, Session, QueueSession, TopicSe
         consumers.remove(consumer.getConsumerId());
     }
 
+    protected void closeConsumers() throws JMSException {
+        for (JmsMessageConsumer consumer : new ArrayList<JmsMessageConsumer>(consumers.values())) {
+            consumer.close();
+        }
+    }
+
     protected JmsMessageConsumer lookup(JmsConsumerId consumerId) {
         return consumers.get(consumerId);
     }

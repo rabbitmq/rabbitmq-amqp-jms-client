@@ -51,16 +51,21 @@ public class JmsXASession extends JmsSession implements XASession {
     @Override
     protected void doClose() throws JMSException {
         boolean interrupted = Thread.interrupted();
-        shutdown();
-        ((JmsXATransactionContext) getTransactionContext()).getXAResource().closeWhenBranchesComplete(() -> {
-            try {
-                destroy();
-            } catch (JMSException e) {
-                LOG.debug("Failed to close the session of completed XA branches: {}", e.getMessage());
+        try {
+            // The links of the consumers would otherwise keep their credit until the session ends.
+            closeConsumers();
+        } finally {
+            shutdown();
+            ((JmsXATransactionContext) getTransactionContext()).getXAResource().closeWhenBranchesComplete(() -> {
+                try {
+                    destroy();
+                } catch (JMSException e) {
+                    LOG.debug("Failed to close the session of completed XA branches: {}", e.getMessage());
+                }
+            });
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
-        });
-        if (interrupted) {
-            Thread.currentThread().interrupt();
         }
     }
 
