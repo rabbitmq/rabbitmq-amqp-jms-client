@@ -123,6 +123,7 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
     private final AtomicLong tempDestIdGenerator = new AtomicLong();
     private final AtomicLong transactionIdGenerator = new AtomicLong();
     private final AtomicLong connectionConsumerIdGenerator = new AtomicLong();
+    private final AtomicLong interruptions = new AtomicLong();
     private final Map<AsyncResult, AsyncResult> requests = new ConcurrentHashMap<>();
 
     protected JmsConnection(final JmsConnectionInfo connectionInfo, Provider provider) throws JMSException {
@@ -563,6 +564,13 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
         }
 
         return result;
+    }
+
+    /**
+     * The number of times that the connection to the remote peer was interrupted or failed.
+     */
+    long getInterruptions() {
+        return interruptions.get();
     }
 
     protected void removeSession(JmsSessionInfo sessionInfo) {
@@ -1329,6 +1337,7 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
             LOG.info("Connection {} interrupted to server: {}:{}", connectionInfo.getId(), remoteURI.getHost(), remoteURI.getPort());
         }
 
+        interruptions.incrementAndGet();
         for (JmsSession session : sessions.values()) {
             session.onConnectionInterrupted();
         }
@@ -1454,6 +1463,7 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
 
         // Signal that connection dropped we need to mark transactions as
         // failed, deliver failure events to asynchronous send completions etc.
+        interruptions.incrementAndGet();
         for (JmsSession session : sessions.values()) {
             try {
                 session.onConnectionInterrupted();

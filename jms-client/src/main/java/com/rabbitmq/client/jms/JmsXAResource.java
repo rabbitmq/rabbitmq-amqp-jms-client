@@ -21,7 +21,6 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicLong;
 
 import javax.transaction.xa.XAException;
 import javax.transaction.xa.XAResource;
@@ -63,7 +62,6 @@ public class JmsXAResource implements XAResource {
     private final JmsXASession session;
     private final JmsConnection connection;
     private final Map<String, Branch> branches = new HashMap<>();
-    private final AtomicLong interruptions = new AtomicLong();
     private volatile Branch current;
     // Set when the session was closed while a branch of it was not prepared yet.
     private Runnable deferredClose;
@@ -91,7 +89,7 @@ public class JmsXAResource implements XAResource {
                     throw new XAException(XAException.XAER_PROTO);
                 }
                 // Read before the request, so that an interruption during the request loses the branch.
-                long interruptionsAtStart = interruptions.get();
+                long interruptionsAtStart = connection.getInterruptions();
                 connection.xa(request(Type.START, xid).setTransactionId(connection.getNextTransactionId()));
                 branch = new Branch(xid, key, interruptionsAtStart);
                 branches.put(key, branch);
@@ -403,7 +401,7 @@ public class JmsXAResource implements XAResource {
      */
     private boolean isLost(Branch branch) {
         return branch.state != State.PREPARED
-            && (branch.interruptions != interruptions.get() || session.isClosed() && deferredClose == null);
+            && (branch.interruptions != connection.getInterruptions() || session.isClosed() && deferredClose == null);
     }
 
     boolean isAssociated() {
@@ -413,10 +411,6 @@ public class JmsXAResource implements XAResource {
     boolean isAssociatedWithLostBranch() {
         Branch branch = current;
         return branch != null && isLost(branch);
-    }
-
-    void onConnectionInterrupted() {
-        interruptions.incrementAndGet();
     }
 
     void onConnectionRecovery(Provider provider) throws Exception {

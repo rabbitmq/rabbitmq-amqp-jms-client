@@ -112,7 +112,7 @@ public class JmsXATransactionContext implements JmsTransactionContext {
 
     @Override
     public void onConnectionInterrupted() {
-        xaResource.onConnectionInterrupted();
+        // JmsXAResource reads the interruptions of the connection, as a closed session is not told.
     }
 
     @Override

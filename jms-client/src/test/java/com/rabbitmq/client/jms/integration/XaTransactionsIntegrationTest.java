@@ -253,6 +253,60 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"prepare", "commit", "rollback"})
+    @Timeout(20)
+    public void testBranchOfClosedSessionLostOnFailover(String completion) throws Exception {
+        try (TestAmqpPeer originalPeer = new TestAmqpPeer();
+             TestAmqpPeer finalPeer = new TestAmqpPeer()) {
+
+            Xid xid = new TestXid(1);
+
+            originalPeer.expectSaslAnonymous();
+            originalPeer.expectOpen();
+            originalPeer.expectBegin();
+            originalPeer.expectBegin();
+            expectXaCoordinatorAttach(originalPeer);
+            expectXaDeclare(originalPeer, xid, TXN_ID_1);
+            originalPeer.expectBegin();
+            originalPeer.dropAfterLastHandler();
+
+            finalPeer.expectSaslAnonymous();
+            finalPeer.expectOpen();
+            finalPeer.expectBegin();
+            finalPeer.expectBegin();
+
+            JmsXAConnection connection = createFailoverXAConnection(null, originalPeer, finalPeer);
+            CountDownLatch restored = awaitRestored(connection);
+            XASession session = connection.createXASession();
+            XAResource resource = session.getXAResource();
+
+            resource.start(xid, XAResource.TMNOFLAGS);
+            session.close();
+            connection.createXASession();
+            assertTrue(restored.await(5, TimeUnit.SECONDS));
+
+            resource.end(xid, XAResource.TMSUCCESS);
+            switch (completion) {
+                case "prepare":
+                    assertXaError(XAException.XA_RBROLLBACK, () -> resource.prepare(xid));
+                    break;
+                case "commit":
+                    assertXaError(XAException.XA_RBROLLBACK, () -> resource.commit(xid, true));
+                    break;
+                case "rollback":
+                    resource.rollback(xid);
+                    break;
+            }
+
+            finalPeer.expectClose();
+            connection.close();
+
+            originalPeer.waitForAllHandlersToComplete(2000);
+            finalPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
     @Test
     @Timeout(20)
     public void testAcknowledgementsInBranchLostOnFailoverAreGivenBack() throws Exception {
