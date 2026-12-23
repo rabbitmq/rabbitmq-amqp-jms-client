@@ -35,7 +35,9 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -72,7 +74,6 @@ import com.rabbitmq.client.jms.test.testpeer.describedtypes.sections.AmqpValueDe
 import com.rabbitmq.client.jms.test.testpeer.matchers.AcceptedMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.ErrorMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.ModifiedMatcher;
-import com.rabbitmq.client.jms.test.testpeer.matchers.ReleasedMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.SourceMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.TransactionalStateMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.sections.MessageAnnotationsSectionMatcher;
@@ -707,10 +708,9 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 assertTrue(receivedMessage instanceof TextMessage);
             }
 
-            // Expect the consumer to be 'stopped' prior to rollback by issuing a 'drain'
-            testPeer.expectLinkFlow(true, true, greaterThan(UnsignedInteger.ZERO));
-
             if (closeConsumer) {
+                // Expect the consumer to be 'stopped' prior to closing by issuing a 'drain'
+                testPeer.expectLinkFlow(true, true, greaterThan(UnsignedInteger.ZERO));
 
                 // Expect the messages that were not consumed to be released
                 int unconsumed = transferCount - consumeCount;
@@ -736,15 +736,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
                 // and reply with accepted and settled disposition to indicate the rollback succeeded
                 testPeer.expectDischarge(txnId, true);
-
-                // Expect the messages that were not consumed to be released
-                int unconsumed = transferCount - consumeCount;
-                for (int i = 1; i <= unconsumed; i++) {
-                    testPeer.expectDisposition(true, new ReleasedMatcher());
-                }
-
-                // Expect the consumer to be 'started' again as rollback completes
-                testPeer.expectLinkFlow(false, false, greaterThan(UnsignedInteger.ZERO));
             }
 
             session.rollback();
@@ -794,9 +785,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             }
 
             // Nothing is released: the messages remain acquired by the consumer.
-            testPeer.expectLinkFlow(true, true, greaterThan(UnsignedInteger.ZERO));
             testPeer.expectDischarge(txnId, true);
-            testPeer.expectLinkFlow(false, false, greaterThan(UnsignedInteger.ZERO));
 
             session.rollback();
 
@@ -830,65 +819,127 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
         }
     }
 
-    // A message that a rollback delivered again was delivered before, so a later
-    // rollback gives it back as a failed delivery, even if the application did not
-    // receive it again.
     @Test
     @Timeout(20)
-    public void testSecondRollbackGivesBackRecoveredMessageAsFailed() throws Exception {
+    public void testRepeatedRollbacksKeepOrderOfPrefetchedMessages() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
-            final int messageCount = 2;
+            final int messageCount = 3;
             Connection connection = testFixture.establishConnecton(testPeer);
             connection.start();
 
-            testPeer.expectBegin();
-            testPeer.expectCoordinatorAttach();
+            Session session = createTransactedSession(testPeer, connection);
+            expectReceiverWithMessages(testPeer, messageCount);
+            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
 
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
-            Queue queue = session.createQueue("myQueue");
+            for (int received = 1; received <= messageCount; received++) {
+                boolean rollback = received < messageCount;
+                Binary txnId = new Binary(new byte[]{ (byte) received });
+                testPeer.expectDeclare(txnId);
+                for (int i = 0; i < received; i++) {
+                    testPeer.expectDisposition(false, acceptedIn(txnId));
+                }
+                for (int i = 0; i < received; i++) {
+                    Message message = consumer.receive(3000);
+                    assertNotNull(message);
+                    assertEquals(i, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+                    assertEquals(i < received - 1, message.getJMSRedelivered());
+                }
 
-            testPeer.expectReceiverAttach();
-            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
-                                                       messageCount, false, false, greaterThan(UnsignedInteger.ZERO), 1, false, true);
+                testPeer.expectDischarge(txnId, rollback);
+                if (rollback) {
+                    session.rollback();
+                } else {
+                    for (int i = 0; i < received; i++) {
+                        testPeer.expectDisposition(true, acceptedIn(txnId));
+                    }
+                    session.commit();
+                }
+            }
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    // A message that a rollback delivered again was delivered before, even if the
+    // application did not receive it again.
+    @Test
+    @Timeout(20)
+    public void testCloseAfterRollbackGivesBackRecoveredMessageAsFailed() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            Session session = createTransactedSession(testPeer, connection);
+            expectReceiverWithMessages(testPeer, 2);
+            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
 
             Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDeclare(txnId);
-            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId));
-            stateMatcher.withOutcome(new AcceptedMatcher());
-            for (int i = 1; i <= messageCount; i++) {
-                testPeer.expectDisposition(false, stateMatcher);
-            }
-
-            MessageConsumer messageConsumer = session.createConsumer(queue);
-            for (int i = 0; i < messageCount; i++) {
-                assertNotNull(messageConsumer.receive(3000));
-            }
-
-            testPeer.expectLinkFlow(true, true, greaterThan(UnsignedInteger.ZERO));
+            testPeer.expectDisposition(false, acceptedIn(txnId));
+            assertNotNull(consumer.receive(3000));
             testPeer.expectDischarge(txnId, true);
-            testPeer.expectLinkFlow(false, false, greaterThan(UnsignedInteger.ZERO));
-
             session.rollback();
 
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId2);
-            TransactionalStateMatcher stateMatcher2 = new TransactionalStateMatcher();
-            stateMatcher2.withTxnId(equalTo(txnId2));
-            stateMatcher2.withOutcome(new AcceptedMatcher());
-            testPeer.expectDisposition(false, stateMatcher2);
-            Message message = messageConsumer.receive(3000);
-            assertNotNull(message);
-            assertEquals(0, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
-
-            testPeer.expectLinkFlow(true, true, greaterThan(UnsignedInteger.ZERO));
-            testPeer.expectDischarge(txnId2, true);
             testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)));
-            testPeer.expectLinkFlow(false, false, greaterThan(UnsignedInteger.ZERO));
+            testPeer.expectDetach(true, true, true);
+            testPeer.expectDispositionThatIsReleasedAndSettled();
+            consumer.close();
 
-            session.rollback();
+            testPeer.expectClose();
+            connection.close();
 
             testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testRollbackInListenerKeepsOrderOfPrefetchedMessages() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            final int messageCount = 3;
+            Connection connection = testFixture.establishConnecton(testPeer);
+
+            Session session = createTransactedSession(testPeer, connection);
+            expectReceiverWithMessages(testPeer, messageCount);
+            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
+
+            // Each message is rolled back once and then committed.
+            for (int i = 0; i < messageCount; i++) {
+                Binary txnId1 = new Binary(new byte[]{ (byte) 1, (byte) i });
+                testPeer.expectDeclare(txnId1);
+                testPeer.expectDisposition(false, acceptedIn(txnId1));
+                testPeer.expectDischarge(txnId1, true);
+                Binary txnId2 = new Binary(new byte[]{ (byte) 2, (byte) i });
+                testPeer.expectDeclare(txnId2);
+                testPeer.expectDisposition(false, acceptedIn(txnId2));
+                testPeer.expectDischarge(txnId2, false);
+                testPeer.expectDisposition(true, acceptedIn(txnId2));
+            }
+
+            BlockingQueue<Integer> received = new LinkedBlockingQueue<>();
+            consumer.setMessageListener(message -> {
+                try {
+                    boolean redelivered = message.getJMSRedelivered();
+                    received.add(message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+                    if (redelivered) {
+                        session.commit();
+                    } else {
+                        session.rollback();
+                    }
+                } catch (JMSException e) {
+                    received.add(-1);
+                }
+            });
+            connection.start();
+
+            for (int i = 0; i < messageCount; i++) {
+                assertEquals(i, received.poll(3, TimeUnit.SECONDS));
+                assertEquals(i, received.poll(3, TimeUnit.SECONDS));
+            }
+            testPeer.waitForAllHandlersToComplete(3000);
 
             testPeer.expectClose();
             connection.close();
@@ -973,7 +1024,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
     @Test
     @Timeout(20)
-    public void testRollbackTransactedSessionWithPrefetchFullBeforeStoppingConsumer() throws Exception {
+    public void testRollbackOfSendWithPrefetchFull() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
             final int messageCount = 5;
             Connection connection = testFixture.establishConnecton(testPeer, "?jms.prefetchPolicy.all=" + messageCount);
@@ -1012,72 +1063,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectTransfer(messageMatcher, stateMatcher, txState, true);
 
             producer.send(session.createMessage());
-
-            // The consumer will be 'stopped' prior to rollback, however we will NOT send a 'drain' Flow
-            // frame as we have manipulated that all the credit was already used, i.e. it already stopped.
-
-            // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
-            // and reply with accepted and settled disposition to indicate the rollback succeeded
-            testPeer.expectDischarge(txnId, true);
-
-            session.rollback();
-
-            testPeer.expectClose();
-            connection.close();
-
-            testPeer.waitForAllHandlersToComplete(1000);
-        }
-    }
-
-    @Test
-    @Timeout(20)
-    public void testRollbackTransactedSessionWithPrefetchFullyUtilisedByDrainWhenStoppingConsumer() throws Exception {
-        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
-            final int messageCount = 5;
-            Connection connection = testFixture.establishConnecton(testPeer, "?jms.prefetchPolicy.all=" + messageCount);
-            connection.start();
-
-            testPeer.expectBegin();
-            testPeer.expectCoordinatorAttach();
-
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
-            Queue queue = session.createQueue("myQueue");
-
-            // Create a consumer, expect it to flow credit, but don't send it any messages
-            testPeer.expectReceiverAttach();
-            testPeer.expectLinkFlow(false, false, equalTo(UnsignedInteger.valueOf(messageCount)));
-
-            session.createConsumer(queue);
-
-            // Create a producer to use in provoking creation of the AMQP transaction
-            testPeer.expectSenderAttach();
-            MessageProducer producer = session.createProducer(queue);
-
-            // Expect the message which provoked creating the transaction
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-            TransferPayloadCompositeMatcher messageMatcher = new TransferPayloadCompositeMatcher();
-            messageMatcher.setHeadersMatcher(new MessageHeaderSectionMatcher(true));
-            messageMatcher.setMessageAnnotationsMatcher( new MessageAnnotationsSectionMatcher(true));
-
-            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId));
-            stateMatcher.withOutcome(nullValue());
-
-            TransactionalState txState = new TransactionalState();
-            txState.setTxnId(txnId);
-            txState.setOutcome(new Accepted());
-
-            testPeer.expectTransfer(messageMatcher, stateMatcher, txState, true);
-
-            producer.send(session.createMessage());
-
-            // Expect the consumer to be 'stopped' prior to rollback by issuing a 'drain' Flow.
-            // Action the drain by filling the prefetch (which is equivalent to this having happened while
-            // the Flow was in flight to the peer), and then DONT send a flow frame back to the client
-            // as it can tell from the messages that all the credit has been used.
-            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
-                                                       messageCount, true, false, equalTo(UnsignedInteger.valueOf(messageCount)), 1, false);
 
             // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
             // and reply with accepted and settled disposition to indicate the rollback succeeded
@@ -2143,58 +2128,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
     }
 
     @Test
-    @Timeout(20)
-    public void testRollbackWithNoResponseForSuspendConsumer() throws Exception {
-        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
-            Connection connection = testFixture.establishConnecton(testPeer, "?amqp.drainTimeout=1000");
-            connection.start();
-
-            testPeer.expectBegin();
-            testPeer.expectCoordinatorAttach();
-
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
-            Queue queue = session.createQueue("myQueue");
-
-            testPeer.expectReceiverAttach();
-            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
-
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
-            // Then expect an *unsettled* TransactionalState disposition for the message once received by the consumer
-            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId));
-            stateMatcher.withOutcome(new AcceptedMatcher());
-
-            testPeer.expectDisposition(false, stateMatcher);
-
-            // Read one so we try to suspend on rollback
-            MessageConsumer messageConsumer = session.createConsumer(queue);
-            Message receivedMessage = messageConsumer.receive(3000);
-
-            assertNotNull(receivedMessage);
-            assertTrue(receivedMessage instanceof TextMessage);
-
-            // Expect the consumer to be 'stopped' prior to rollback by issuing a 'drain'
-            testPeer.expectLinkFlow(true, false, greaterThan(UnsignedInteger.ZERO));
-
-            // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
-            // and reply with accepted and settled disposition to indicate the rollback succeeded
-            testPeer.expectDischarge(txnId, true);
-
-            try {
-                session.rollback();
-                fail("Should throw a timed out exception");
-            } catch (JmsOperationTimedOutException jmsEx) {}
-
-            testPeer.expectClose();
-            connection.close();
-
-            testPeer.waitForAllHandlersToComplete(1000);
-        }
-    }
-
-    @Test
     @Timeout(30)
     public void testConsumerMessageOrderOnTransactedSession() throws IOException, Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
@@ -2655,6 +2588,18 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
         txState.setOutcome(outcome);
 
         testPeer.expectTransfer(messageMatcher, stateMatcher, false, outcome != null, txState, true, 0, outcomeDelay);
+    }
+
+    private static Session createTransactedSession(TestAmqpPeer testPeer, Connection connection) throws Exception {
+        testPeer.expectBegin();
+        testPeer.expectCoordinatorAttach();
+        return connection.createSession(true, Session.SESSION_TRANSACTED);
+    }
+
+    private static void expectReceiverWithMessages(TestAmqpPeer testPeer, int messageCount) throws Exception {
+        testPeer.expectReceiverAttach();
+        testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
+                                                   messageCount, false, false, greaterThan(UnsignedInteger.ZERO), 1, false, true);
     }
 
     private static TransactionalStateMatcher acceptedIn(Binary txnId) {

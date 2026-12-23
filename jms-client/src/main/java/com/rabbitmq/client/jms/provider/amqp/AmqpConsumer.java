@@ -714,7 +714,6 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
     }
 
     public void postRollback() {
-        releasePrefetch();
         redeliverTransactedDeliveries();
         tryCompleteDeferredClose();
     }
@@ -760,8 +759,9 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
 
     /**
      * After a rollback, the messages acknowledged in the transaction are still
-     * acquired by us, so we deliver them again, as a session recover does.
-     * A consumer that is closing gives them back to the remote peer instead.
+     * acquired by us, so we deliver them again ahead of the prefetched messages,
+     * as a session recover does. A consumer that is closing gives them back to the
+     * remote peer instead.
      */
     private void redeliverTransactedDeliveries() {
         if (deferredClose) {
@@ -849,8 +849,7 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
             if (current.getContext() instanceof JmsInboundMessageDispatch) {
                 JmsInboundMessageDispatch envelope = (JmsInboundMessageDispatch) current.getContext();
                 if (!envelope.isDelivered()) {
-                    // A recovered message was delivered before, so it counts as a failed delivery.
-                    handleDisposition(envelope, current, envelope.isRecovered() ? MODIFIED_FAILED : Released.getInstance());
+                    handleDisposition(envelope, current, Released.getInstance());
                 }
             } else {
                 LOG.debug("{} Found incomplete delivery with no context during release processing", AmqpConsumer.this);

@@ -21,7 +21,6 @@ import jakarta.jms.TransactionInProgressException;
 
 import com.rabbitmq.client.jms.message.JmsInboundMessageDispatch;
 import com.rabbitmq.client.jms.message.JmsOutboundMessageDispatch;
-import com.rabbitmq.client.jms.meta.JmsResourceId;
 import com.rabbitmq.client.jms.meta.JmsTransactionId;
 import com.rabbitmq.client.jms.provider.Provider;
 import com.rabbitmq.client.jms.provider.ProviderConstants.ACK_TYPE;
@@ -102,11 +101,6 @@ public class JmsXATransactionContext implements JmsTransactionContext {
 
     @Override
     public boolean isInTransaction() {
-        return xaResource.isAssociated();
-    }
-
-    @Override
-    public boolean isActiveInThisContext(JmsResourceId resouceId) {
         return xaResource.isAssociated();
     }
 

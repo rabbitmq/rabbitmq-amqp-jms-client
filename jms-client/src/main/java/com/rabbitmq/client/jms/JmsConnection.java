@@ -733,27 +733,6 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
         }
     }
 
-    void stopResource(JmsResource resource) throws JMSException {
-        stopResource(resource, null);
-    }
-
-    void stopResource(JmsResource resource, ProviderSynchronization synchronization) throws JMSException {
-        checkClosedOrFailed();
-
-        try {
-            ProviderFuture request = provider.newProviderFuture(synchronization);
-            requests.put(request, request);
-            try {
-                provider.stop(resource, request);
-                request.sync();
-            } finally {
-                requests.remove(request);
-            }
-        } catch (Exception ioe) {
-            throw JmsExceptionSupport.create(ioe);
-        }
-    }
-
     void destroyResource(JmsResource resource) throws JMSException {
         destroyResource(resource, null);
     }

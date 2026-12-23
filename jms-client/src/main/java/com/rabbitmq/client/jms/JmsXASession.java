@@ -85,7 +85,6 @@ public class JmsXASession extends JmsSession implements XASession {
         return true;
     }
 
-    // Unlike `JmsSession`, this does not suspend the consumers first.
     @Override
     public void commit() throws JMSException {
         checkClosed();

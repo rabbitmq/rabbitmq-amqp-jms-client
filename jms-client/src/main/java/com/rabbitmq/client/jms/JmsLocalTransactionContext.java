@@ -436,16 +436,6 @@ public class JmsLocalTransactionContext implements JmsTransactionContext {
         return true;
     }
 
-    @Override
-    public boolean isActiveInThisContext(JmsResourceId resouceId) {
-        lock.readLock().lock();
-        try {
-            return participants.containsKey(resouceId);
-        } finally {
-            lock.readLock().unlock();
-        }
-    }
-
     //------------- Implementation methods -----------------------------------//
 
     /*

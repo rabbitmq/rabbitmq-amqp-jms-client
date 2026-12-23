@@ -20,7 +20,6 @@ import jakarta.jms.JMSException;
 
 import com.rabbitmq.client.jms.message.JmsInboundMessageDispatch;
 import com.rabbitmq.client.jms.message.JmsOutboundMessageDispatch;
-import com.rabbitmq.client.jms.meta.JmsResourceId;
 import com.rabbitmq.client.jms.meta.JmsTransactionId;
 import com.rabbitmq.client.jms.provider.Provider;
 import com.rabbitmq.client.jms.provider.ProviderConstants.ACK_TYPE;
@@ -129,23 +128,6 @@ public interface JmsTransactionContext {
      * @return true if there is a transaction in progress even if the current is failed.
      */
     boolean isInTransaction();
-
-    /**
-     * Allows a resource to query the transaction context to determine if it has pending
-     * work in the current transaction.
-     *
-     * Callers should use caution with this method as it is only a view into the current
-     * state without blocking ongoing transaction operations.  The best use of this method is
-     * in the validation method of a JmsTransactionSynchronization to determine if the
-     * synchronization needs to be added based on whether to requesting resource has any
-     * pending operations.
-     *
-     * @param resouceId
-     *      The JmsResourceId of the resource making this query.
-     *
-     * @return true if the resource has pending work in the current transaction.
-     */
-    boolean isActiveInThisContext(JmsResourceId resouceId);
 
     /**
      * Signals that the connection that was previously established has been lost and the

@@ -581,23 +581,6 @@ public class JmsMessageConsumer implements AutoCloseable, MessageConsumer, JmsMe
         }
     }
 
-    void suspendForRollback() throws JMSException {
-        stop();
-
-        try {
-            session.getConnection().stopResource(consumerInfo);
-        } finally {
-            if (session.getTransactionContext().isActiveInThisContext(getConsumerId())) {
-                messageQueue.clear();
-            }
-        }
-    }
-
-    void resumeAfterRollback() throws JMSException {
-        start();
-        startConsumerResource();
-    }
-
     /**
      * @return the id
      */

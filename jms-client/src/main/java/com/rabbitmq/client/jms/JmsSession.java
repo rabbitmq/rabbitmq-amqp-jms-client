@@ -287,20 +287,7 @@ public class JmsSession implements AutoCloseable, Session, QueueSession, TopicSe
             throw new jakarta.jms.IllegalStateException("Not a transacted session");
         }
 
-        // Stop processing any new messages that arrive
-        try {
-            for (JmsMessageConsumer c : consumers.values()) {
-                c.suspendForRollback();
-            }
-        } finally {
-            transactionContext.rollback();
-        }
-
-        // Currently some consumers won't get suspended and some won't restart
-        // after a failed rollback.
-        for (JmsMessageConsumer c : consumers.values()) {
-            c.resumeAfterRollback();
-        }
+        transactionContext.rollback();
     }
 
     @Override
