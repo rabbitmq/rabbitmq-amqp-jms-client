@@ -72,6 +72,7 @@ public final class JmsXaRequest {
             case ROLLBACK:
             case FORGET:
             case RECOVER:
+            case GET_TIMEOUT:
                 return true;
             default:
                 return false;

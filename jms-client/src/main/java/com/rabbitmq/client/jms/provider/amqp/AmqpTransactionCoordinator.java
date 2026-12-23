@@ -447,12 +447,17 @@ public class AmqpTransactionCoordinator extends AmqpAbstractResource<JmsSessionI
 
         // Alert any pending operation that the link failed to complete the pending
         // begin / commit / rollback operation.
+        ErrorCondition remoteError = getEndpoint().getRemoteCondition();
         Delivery pending = getEndpoint().head();
         while (pending != null) {
             Delivery nextPending = pending.next();
             if (pending.getContext() != null && pending.getContext() instanceof OperationContext) {
                 OperationContext context = (OperationContext) pending.getContext();
-                context.request.onFailure(cause);
+                if (completesBranch(context.getXaRequest()) && remoteError != null && remoteError.getCondition() != null) {
+                    context.request.onFailure(toXaException(remoteError));
+                } else {
+                    context.request.onFailure(cause);
+                }
             }
 
             pending = nextPending;
@@ -473,6 +478,15 @@ public class AmqpTransactionCoordinator extends AmqpAbstractResource<JmsSessionI
         }
 
         LOG.debug("Transaction Coordinator link {} was remotely closed", getResourceInfo());
+    }
+
+    /**
+     * The broker rolls back the transaction of a branch that has not been prepared when it
+     * detaches the control link, and its error tells the outcome.
+     */
+    private static boolean completesBranch(JmsXaRequest xaRequest) {
+        return xaRequest != null && (xaRequest.getType() == JmsXaRequest.Type.PREPARE
+            || xaRequest.getType() == JmsXaRequest.Type.COMMIT_ONE_PHASE);
     }
 
     //----- Internal implementation ------------------------------------------//

@@ -93,7 +93,14 @@ public class JmsXAResource implements XAResource {
                 connection.xa(request(Type.START, xid).setTransactionId(connection.getNextTransactionId()));
                 branch = new Branch(xid, key, interruptionsAtStart);
                 branches.put(key, branch);
-                break;
+                branch.state = State.ACTIVE;
+                current = branch;
+                if (isLost(branch)) {
+                    // A recovery before the association does not resume the branch, so the
+                    // work of the session would not be dropped.
+                    resumeLostBranch(xid);
+                }
+                return;
             case TMJOIN:
             case TMRESUME:
                 if (current != null) {
@@ -105,7 +112,7 @@ public class JmsXAResource implements XAResource {
                 if (branch.state == State.ROLLBACK_ONLY) {
                     throw new XAException(XAException.XA_RBROLLBACK);
                 }
-                if (branch.state != State.SUSPENDED && branch.state != State.ENDED) {
+                if (branch.state != State.SUSPENDED && (flags == TMRESUME || branch.state != State.ENDED)) {
                     throw new XAException(XAException.XAER_PROTO);
                 }
                 connection.xa(request(Type.RESUME, xid));
@@ -358,6 +365,9 @@ public class JmsXAResource implements XAResource {
 
     @Override
     public Xid[] recover(int flag) throws XAException {
+        if ((flag & ~(TMSTARTRSCAN | TMENDRSCAN)) != 0) {
+            throw new XAException(XAException.XAER_INVAL);
+        }
         if ((flag & TMSTARTRSCAN) == 0) {
             return new Xid[0];
         }
@@ -411,6 +421,14 @@ public class JmsXAResource implements XAResource {
     boolean isAssociatedWithLostBranch() {
         Branch branch = current;
         return branch != null && isLost(branch);
+    }
+
+    private void resumeLostBranch(Xid xid) {
+        try {
+            connection.xa(request(Type.RESUME, xid));
+        } catch (XAException e) {
+            // The connection is offline, and its recovery resumes the branch.
+        }
     }
 
     void onConnectionRecovery(Provider provider) throws Exception {

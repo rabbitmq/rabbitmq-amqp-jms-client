@@ -123,7 +123,8 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
         try (TestAmqpPeer peer = new TestAmqpPeer()) {
             JmsXAConnection connection = createXAConnection(peer);
             peer.expectBegin();
-            XAResource resource = connection.createXASession().getXAResource();
+            XASession session = connection.createXASession();
+            XAResource resource = session.getXAResource();
             expectXaCoordinatorAttach(peer, UnsignedInteger.valueOf(seconds));
 
             assertEquals(seconds, resource.getTransactionTimeout());
@@ -137,6 +138,11 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
             resource.end(xid, XAResource.TMSUCCESS);
             peer.expectDischarge(TXN_ID_1, true);
             resource.rollback(xid);
+
+            peer.expectEnd();
+            session.close();
+            expectXaCoordinatorAttach(peer, UnsignedInteger.valueOf(seconds));
+            assertEquals(seconds, resource.getTransactionTimeout());
 
             peer.expectClose();
             connection.close();
@@ -768,6 +774,7 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
             expectXaControl(testPeer, XA_PREPARE, TXN_ID_2, new Accepted());
             resource.start(prepared, XAResource.TMNOFLAGS);
             resource.end(prepared, XAResource.TMSUCCESS);
+            assertXaError(XAException.XAER_PROTO, () -> resource.start(prepared, XAResource.TMRESUME));
             resource.prepare(prepared);
             assertXaError(XAException.XAER_PROTO, () -> resource.start(prepared, XAResource.TMRESUME));
             assertXaError(XAException.XAER_NOTA, () -> resource.end(new TestXid(4), XAResource.TMSUCCESS));
@@ -789,6 +796,8 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
             resource.end(detached, XAResource.TMSUCCESS);
             testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)));
             assertXaError(XAException.XA_RBROLLBACK, () -> resource.prepare(detached));
+
+            assertXaError(XAException.XAER_INVAL, () -> resource.recover(XAResource.TMSUCCESS));
 
             testPeer.expectClose();
             connection.close();
@@ -863,6 +872,34 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
 
             testPeer.expectTransfer(textMessage("outside"));
             producer.send(session.createTextMessage("outside"));
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testControlLinkDetachDuringPrepareRollsBackBranch() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer()) {
+            Xid xid = new TestXid(1);
+
+            JmsXAConnection connection = createXAConnection(testPeer);
+
+            testPeer.expectBegin();
+            XASession session = connection.createXASession();
+            XAResource resource = session.getXAResource();
+
+            expectXaCoordinatorAttach(testPeer);
+            expectXaDeclare(testPeer, xid, TXN_ID_1);
+            resource.start(xid, XAResource.TMNOFLAGS);
+            resource.end(xid, XAResource.TMSUCCESS);
+
+            testPeer.expectTransfer(new ControlMatcher(XA_PREPARE, TXN_ID_1), nullValue(), false, false, null, false);
+            testPeer.remotelyCloseLastCoordinatorLink();
+            assertXaError(XAException.XA_RBROLLBACK, () -> resource.prepare(xid));
 
             testPeer.expectClose();
             connection.close();
