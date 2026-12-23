@@ -2446,6 +2446,11 @@ public class TestAmqpPeer implements AutoCloseable
 
     public void remotelyCloseLastCoordinatorLink(boolean expectDetachResponse, boolean closed, Symbol errorType, String errorMessage)
     {
+        remotelyCloseLastCoordinatorLink(expectDetachResponse, closed, errorType, errorMessage, 0);
+    }
+
+    public void remotelyCloseLastCoordinatorLink(boolean expectDetachResponse, boolean closed, Symbol errorType, String errorMessage, long delayBeforeSend)
+    {
         // Now remotely end the last attached transaction coordinator
         synchronized (_handlersLock) {
             CompositeAmqpPeerRunnable comp = insertCompsiteActionForLastHandler();
@@ -2462,6 +2467,7 @@ public class TestAmqpPeer implements AutoCloseable
 
             // The response frame channel will be dynamically set based on the previous frames. Using the -1 is an illegal placeholder.
             final FrameSender frameSender = new FrameSender(this, FrameType.AMQP, -1, detachFrame, null);
+            frameSender.setSendDelay(delayBeforeSend);
             frameSender.setValueProvider(new ValueProvider() {
                 @Override
                 public void setValues() {

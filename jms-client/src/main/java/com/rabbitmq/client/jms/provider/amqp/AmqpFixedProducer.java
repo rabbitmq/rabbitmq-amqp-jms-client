@@ -136,6 +136,9 @@ public class AmqpFixedProducer extends AmqpProducer {
             AmqpTransactionContext context = session.getTransactionContext();
             delivery.disposition(context.getTxnEnrolledState());
             context.registerTxProducer(this);
+            if (!presettle && !isReleasedOutcomeSuccessful(send)) {
+                send.txSends = context.sendStarted();
+            }
         }
 
         // Write the already encoded AMQP message into the Sender
@@ -358,6 +361,7 @@ public class AmqpFixedProducer extends AmqpProducer {
 
         private Delivery delivery;
         private ScheduledFuture<?> requestTimeout;
+        private AmqpTransactedSends txSends;
 
         public InFlightSend(JmsOutboundMessageDispatch envelope, AsyncResult request) {
             this.envelope = envelope;
@@ -376,8 +380,11 @@ public class AmqpFixedProducer extends AmqpProducer {
                 } else {
                     getParent().getProvider().fireNonFatalProviderException(ProviderExceptionSupport.createNonFatalOrPassthrough(cause));
                 }
+                completeTransactedSend(cause);
             } else {
+                // The caller of the send gets the failure, and can still commit the transaction.
                 request.onFailure(cause);
+                completeTransactedSend(null);
             }
         }
 
@@ -391,6 +398,15 @@ public class AmqpFixedProducer extends AmqpProducer {
 
             if (envelope.isCompletionRequired()) {
                 getParent().getProvider().getProviderListener().onCompletedMessageSend(envelope);
+            }
+            completeTransactedSend(null);
+        }
+
+        private void completeTransactedSend(ProviderException failure) {
+            if (txSends != null) {
+                AmqpTransactedSends sends = txSends;
+                txSends = null;
+                sends.completed(failure);
             }
         }
 

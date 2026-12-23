@@ -20,10 +20,13 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import javax.transaction.xa.XAException;
 
+import com.rabbitmq.client.jms.meta.JmsConnectionInfo;
 import com.rabbitmq.client.jms.meta.JmsConsumerId;
 import com.rabbitmq.client.jms.meta.JmsProducerId;
 import com.rabbitmq.client.jms.meta.JmsSessionInfo;
@@ -37,6 +40,7 @@ import com.rabbitmq.client.jms.provider.ProviderException;
 import com.rabbitmq.client.jms.provider.WrappedAsyncResult;
 import com.rabbitmq.client.jms.provider.amqp.builders.AmqpTransactionCoordinatorBuilder;
 import com.rabbitmq.client.jms.provider.exceptions.ProviderIllegalStateException;
+import com.rabbitmq.client.jms.provider.exceptions.ProviderOperationTimedOutException;
 import com.rabbitmq.client.jms.provider.exceptions.ProviderTransactionRolledBackException;
 import org.apache.qpid.proton.amqp.Binary;
 import org.apache.qpid.proton.amqp.messaging.Accepted;
@@ -54,10 +58,13 @@ public class AmqpTransactionContext implements AmqpResourceParent {
 
     private static final Logger LOG = LoggerFactory.getLogger(AmqpTransactionContext.class);
 
+    private static final long DEFAULT_TRANSACTION_TIMEOUT = TimeUnit.MINUTES.toMillis(30);
+
     private final AmqpSession session;
     private final JmsSessionInfo resourceInfo;
     private final Map<JmsConsumerId, AmqpConsumer> txConsumers = new HashMap<>();
     private final Map<JmsProducerId, AmqpProducer> txProducers = new HashMap<>();
+    private final Map<JmsTransactionId, AmqpTransactedSends> txSends = new HashMap<>();
 
     private JmsTransactionId current;
     private TransactionalState cachedAcceptedState;
@@ -174,7 +181,12 @@ public class AmqpTransactionContext implements AmqpResourceParent {
             return;
         }
 
+        if (awaitSends(current, request, () -> commit(transactionInfo, nextTransactionInfo, request))) {
+            return;
+        }
+
         preCommit();
+        final ProviderException sendFailure = endSends(current);
 
         LOG.trace("TX Context[{}] committing current TX[[]]", this, current);
 
@@ -192,7 +204,13 @@ public class AmqpTransactionContext implements AmqpResourceParent {
             return;
         }
 
-        coordinator.discharge(current, true, new DischargeCompletion(request, true));
+        final DischargeCompletion completion = new DischargeCompletion(request, true);
+        if (sendFailure == null) {
+            coordinator.discharge(current, true, completion);
+        } else {
+            coordinator.discharge(current, false, new FailedSendCompletion(completion,
+                new ProviderTransactionRolledBackException(failedSendMessage(sendFailure), sendFailure)));
+        }
         startTransaction(nextTransactionInfo);
     }
 
@@ -215,6 +233,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
         }
 
         preRollback();
+        endSends(current);
 
         LOG.trace("TX Context[{}] rolling back current TX[[]]", this, current);
 
@@ -257,7 +276,86 @@ public class AmqpTransactionContext implements AmqpResourceParent {
         }
     }
 
+    //----- Outcomes of sends ------------------------------------------------//
+
+    /**
+     * Called for a send to a queue in the current transaction. The remote peer releases a
+     * message that it cannot route and can still commit the transaction, so a commit waits
+     * for the outcomes and rolls back if a send failed.
+     *
+     * @return the sends to signal with the outcome, or null outside of a transaction.
+     */
+    AmqpTransactedSends sendStarted() {
+        if (current == null) {
+            return null;
+        }
+        AmqpTransactedSends sends = txSends.computeIfAbsent(current, id -> new AmqpTransactedSends());
+        sends.started();
+        return sends;
+    }
+
+    /**
+     * Runs the action once the outcomes of the sends of the transaction are known.
+     *
+     * @return false if they are known already, in which case the action does not run.
+     */
+    private boolean awaitSends(JmsTransactionId txId, AsyncResult request, Action action) {
+        final AmqpTransactedSends sends = txSends.get(txId);
+        if (sends == null || sends.isDecided() || coordinator == null || coordinator.isClosed()) {
+            return false;
+        }
+
+        final ScheduledFuture<?> timeout = getProvider().scheduleRequestTimeout(new NoOpAsyncResult() {
+            @Override
+            public void onFailure(ProviderException result) {
+                sends.fail(result);
+            }
+        }, getSendOutcomeTimeout(), new ProviderOperationTimedOutException("Timed out waiting for the outcome of a send"));
+
+        sends.await(() -> {
+            timeout.cancel(false);
+            if (request.isComplete()) {
+                sends.fail(new ProviderOperationTimedOutException("The request timed out before the outcome of a send was known"));
+            }
+            run(request, action);
+        });
+        return true;
+    }
+
+    // The remote peer rolls back a transaction that exceeds the transaction timeout, but
+    // only tells us in reply to the discharge. It sends the timeout to XA sessions only.
+    private long getSendOutcomeTimeout() {
+        long requestTimeout = getProvider().getRequestTimeout();
+        if (requestTimeout != JmsConnectionInfo.INFINITE) {
+            return requestTimeout;
+        }
+        try {
+            return TimeUnit.SECONDS.toMillis(coordinator.getTransactionTimeout());
+        } catch (ProviderXaException e) {
+            return DEFAULT_TRANSACTION_TIMEOUT;
+        }
+    }
+
+    private ProviderException endSends(JmsTransactionId txId) {
+        AmqpTransactedSends sends = txSends.remove(txId);
+        return sends == null ? null : sends.end();
+    }
+
+    private void stopAwaitingSends() {
+        for (AmqpTransactedSends sends : new ArrayList<>(txSends.values())) {
+            sends.stopWaiting();
+        }
+    }
+
+    private static String failedSendMessage(ProviderException sendFailure) {
+        return "Transaction rolled back because a send failed: " + sendFailure.getMessage();
+    }
+
     //----- XA ---------------------------------------------------------------//
+
+    private interface BranchAction {
+        void run(AsyncResult completion) throws ProviderException;
+    }
 
     private final Map<String, JmsTransactionId> xaBranches = new HashMap<>();
     // Branches that the remote peer rolled back when it detached the control link.
@@ -298,6 +396,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
             }
             txConsumers.clear();
             txProducers.clear();
+            txSends.clear();
         }
         final String key = xaRequest.getKey();
         final JmsTransactionId txId = key == null ? null : xaBranches.get(key);
@@ -325,18 +424,16 @@ public class AmqpTransactionContext implements AmqpResourceParent {
                     result.onFailure(unknownBranch(key, xaRequest));
                     break;
                 }
-                preCommit();
-                withXaCoordinator(result, () -> coordinator.xaPrepare(amqpTransactionId(txId), xaRequest,
-                    new BranchCompletion(key, result)));
+                completeBranch(txId, xaRequest, result, completion ->
+                    coordinator.xaPrepare(amqpTransactionId(txId), xaRequest, completion));
                 break;
             case COMMIT_ONE_PHASE:
                 if (txId == null) {
                     result.onFailure(unknownBranch(key, xaRequest));
                     break;
                 }
-                preCommit();
-                withXaCoordinator(result, () -> coordinator.xaDischarge(amqpTransactionId(txId), false, xaRequest,
-                    new BranchCompletion(key, result)));
+                completeBranch(txId, xaRequest, result, completion ->
+                    coordinator.xaDischarge(amqpTransactionId(txId), false, xaRequest, completion));
                 break;
             case ROLLBACK:
                 if (txId == null && rolledBackBranches.containsKey(key)) {
@@ -354,6 +451,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
                     setCurrent(null);
                 }
                 preRollback();
+                endSends(txId);
                 withXaCoordinator(result, () -> coordinator.xaDischarge(amqpTransactionId(txId), true, xaRequest,
                     new BranchCompletion(key, result)));
                 break;
@@ -375,6 +473,23 @@ public class AmqpTransactionContext implements AmqpResourceParent {
             default:
                 throw new ProviderIllegalStateException("Unknown XA request " + xaRequest);
         }
+    }
+
+    private void completeBranch(JmsTransactionId txId, JmsXaRequest xaRequest, AsyncResult result, BranchAction action) {
+        if (awaitSends(txId, result, () -> xa(xaRequest, result))) {
+            return;
+        }
+        preCommit();
+        final ProviderException sendFailure = endSends(txId);
+        final BranchCompletion completion = new BranchCompletion(xaRequest.getKey(), result);
+        withXaCoordinator(result, () -> {
+            if (sendFailure == null) {
+                action.run(completion);
+            } else {
+                coordinator.xaDischarge(amqpTransactionId(txId), true, xaRequest, new FailedSendCompletion(completion,
+                    new ProviderXaException(XAException.XA_RBROLLBACK, failedSendMessage(sendFailure), sendFailure)));
+            }
+        });
     }
 
     private void xaStart(final JmsXaRequest xaRequest, final AsyncResult result) {
@@ -661,6 +776,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
         // We don't clear the coordinator link so that we can refer to it
         // to check if the current TX has failed due to link closed during
         // normal operations.
+        stopAwaitingSends();
     }
 
     /**
@@ -682,6 +798,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
         if (coordinator != null) {
             coordinator.handleResourceClosure(provider, sessionClosure);
         }
+        stopAwaitingSends();
     }
 
     @Override
@@ -737,6 +854,36 @@ public class AmqpTransactionContext implements AmqpResourceParent {
         @Override
         public boolean isComplete() {
             return complete;
+        }
+    }
+
+    /**
+     * Fails a commit whose transaction was rolled back instead because of a failed send.
+     */
+    private static final class FailedSendCompletion implements AsyncResult {
+
+        private final AsyncResult commit;
+        private final ProviderException failure;
+
+        private FailedSendCompletion(AsyncResult commit, ProviderException failure) {
+            this.commit = commit;
+            this.failure = failure;
+        }
+
+        @Override
+        public void onSuccess() {
+            commit.onFailure(failure);
+        }
+
+        @Override
+        public void onFailure(ProviderException result) {
+            // The remote peer rolls back a transaction that has not been committed.
+            commit.onFailure(failure);
+        }
+
+        @Override
+        public boolean isComplete() {
+            return commit.isComplete();
         }
     }
 

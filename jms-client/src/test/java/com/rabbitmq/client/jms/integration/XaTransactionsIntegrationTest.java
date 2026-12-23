@@ -880,6 +880,56 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @Timeout(20)
+    public void testReleasedSendRollsBackBranch(boolean onePhase) throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer()) {
+            sendInBranch(testPeer, new TransactionalState().setTxnId(TXN_ID_1).setOutcome(new Released()), null, onePhase);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testSendWithoutOutcomeRollsBackBranchAfterTransactionTimeout() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer()) {
+            sendInBranch(testPeer, null, UnsignedInteger.valueOf(1), false);
+        }
+    }
+
+    private void sendInBranch(TestAmqpPeer testPeer, TransactionalState outcome, UnsignedInteger timeout, boolean onePhase) throws Exception {
+        Xid xid = new TestXid(1);
+        JmsXAConnection connection = createXAConnection(testPeer);
+
+        testPeer.expectBegin();
+        XASession session = connection.createXASession();
+        XAResource resource = session.getXAResource();
+        testPeer.expectSenderAttach();
+        MessageProducer producer = session.createProducer(session.createQueue("myQueue"));
+
+        expectXaCoordinatorAttach(testPeer, timeout);
+        expectXaDeclare(testPeer, xid, TXN_ID_1);
+        resource.start(xid, XAResource.TMNOFLAGS);
+
+        testPeer.expectTransfer(textMessage("m1"), new TransactionalStateMatcher().withTxnId(equalTo(TXN_ID_1)),
+            false, outcome != null, outcome, true, 0, 200);
+        testPeer.expectDischarge(TXN_ID_1, true);
+        producer.send(session.createTextMessage("m1"));
+        resource.end(xid, XAResource.TMSUCCESS);
+        assertXaError(XAException.XA_RBROLLBACK, () -> {
+            if (onePhase) {
+                resource.commit(xid, true);
+            } else {
+                resource.prepare(xid);
+            }
+        });
+
+        testPeer.expectClose();
+        connection.close();
+
+        testPeer.waitForAllHandlersToComplete(1000);
+    }
+
     @Test
     @Timeout(20)
     public void testControlLinkDetachDuringPrepareRollsBackBranch() throws Exception {

@@ -493,13 +493,13 @@ public class AmqpTransactionCoordinator extends AmqpAbstractResource<JmsSessionI
         // acceptable way for the remote to indicate the discharge could not
         // be applied.
 
-        if (getParent() != null) {
-            getParent().removeChildResource(this);
-        }
-
         if (getEndpoint() != null) {
             getEndpoint().close();
             getEndpoint().free();
+        }
+
+        if (getParent() != null) {
+            getParent().removeChildResource(this);
         }
 
         LOG.debug("Transaction Coordinator link {} was remotely closed", getResourceInfo());
