@@ -449,6 +449,48 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
         }
     }
 
+    @Test
+    @Timeout(20)
+    public void testXaContextClosedBeforePrepareKeepsConnectionUntilCommit() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer()) {
+            Xid xid = new TestXid(1);
+
+            testPeer.expectSaslPlain("guest", "guest");
+            testPeer.expectOpen();
+            testPeer.expectBegin();
+            String uri = testFixture.buildURI(testPeer, false, null);
+            XAJMSContext context = new JmsConnectionFactory(uri).createXAContext("guest", "guest");
+
+            testPeer.expectBegin();
+            XAResource resource = context.getXAResource();
+            expectXaCoordinatorAttach(testPeer);
+            expectXaDeclare(testPeer, xid, TXN_ID_1);
+            resource.start(xid, XAResource.TMNOFLAGS);
+
+            testPeer.expectSenderAttach();
+            TransactionalStateMatcher inBranch = new TransactionalStateMatcher().withTxnId(equalTo(TXN_ID_1));
+            testPeer.expectTransfer(textMessage("m1"), inBranch,
+                                    new TransactionalState().setTxnId(TXN_ID_1).setOutcome(new Accepted()), true);
+            context.createProducer().send(context.createQueue("myQueue"), "m1");
+
+            resource.end(xid, XAResource.TMSUCCESS);
+            context.close();
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            expectXaControl(testPeer, XA_PREPARE, TXN_ID_1, new Accepted());
+            testPeer.expectEnd();
+            assertEquals(XAResource.XA_OK, resource.prepare(xid));
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            expectXaCoordinatorAttach(testPeer);
+            expectXaControl(testPeer, XA_COMMIT, xid(xid), new Accepted());
+            testPeer.expectClose();
+            resource.commit(xid, false);
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"prepare", "commit", "rollback"})
     @Timeout(20)

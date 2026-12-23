@@ -67,6 +67,8 @@ public class JmsXAResource implements XAResource {
     private volatile Branch current;
     // Set when the session was closed while a branch of it was not prepared yet.
     private Runnable deferredClose;
+    // Set when the connection of an XA context was closed while a branch was not complete yet.
+    private Runnable deferredConnectionClose;
 
     JmsXAResource(JmsXASession session) {
         this.session = session;
@@ -263,10 +265,20 @@ public class JmsXAResource implements XAResource {
         closeIfComplete();
     }
 
+    synchronized void closeConnectionWhenBranchesComplete(Runnable close) {
+        deferredConnectionClose = close;
+        closeIfComplete();
+    }
+
     private void closeIfComplete() {
         if (deferredClose != null && branches.values().stream().allMatch(b -> b.state == State.PREPARED)) {
             Runnable close = deferredClose;
             deferredClose = null;
+            close.run();
+        }
+        if (deferredConnectionClose != null && branches.isEmpty()) {
+            Runnable close = deferredConnectionClose;
+            deferredConnectionClose = null;
             close.run();
         }
     }

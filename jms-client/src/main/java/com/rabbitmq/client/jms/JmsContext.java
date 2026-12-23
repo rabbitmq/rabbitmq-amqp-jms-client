@@ -96,7 +96,7 @@ public class JmsContext implements JMSContext, AutoCloseable {
 
         if (connectionRefCount.decrementAndGet() == 0) {
             try {
-                connection.close();
+                closeConnection();
             } catch (JMSException jmse) {
                 if (failure == null) {
                     failure = JmsExceptionSupport.createRuntimeException(jmse);
@@ -475,6 +475,10 @@ public class JmsContext implements JMSContext, AutoCloseable {
     }
 
     //----- Internal implementation methods ----------------------------------//
+
+    protected void closeConnection() throws JMSException {
+        connection.close();
+    }
 
     protected JmsSession createSession(JmsConnection connection, int sessionMode) throws JMSException {
         return (JmsSession) connection.createSession(sessionMode);

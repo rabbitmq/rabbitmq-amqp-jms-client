@@ -23,10 +23,17 @@ import jakarta.jms.JMSException;
 import jakarta.jms.TransactionInProgressRuntimeException;
 import jakarta.jms.XAJMSContext;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 /**
  * A context whose work is part of the XA transactions that a transaction manager controls.
  */
 public class JmsXAContext extends JmsContext implements XAJMSContext {
+
+    private static final Logger LOG = LoggerFactory.getLogger(JmsXAContext.class);
+
+    private volatile JmsXASession xaSession;
 
     public JmsXAContext(JmsXAConnection connection) {
         super(connection, JMSContext.SESSION_TRANSACTED);
@@ -34,7 +41,28 @@ public class JmsXAContext extends JmsContext implements XAJMSContext {
 
     @Override
     protected JmsSession createSession(JmsConnection connection, int sessionMode) throws JMSException {
-        return (JmsSession) ((JmsXAConnection) connection).createXASession();
+        xaSession = (JmsXASession) ((JmsXAConnection) connection).createXASession();
+        return xaSession;
+    }
+
+    /**
+     * The broker rolls back the branches of a closed connection that are not prepared, and a
+     * prepared branch could then only be completed by recovery.
+     */
+    @Override
+    protected void closeConnection() throws JMSException {
+        JmsXASession session = xaSession;
+        if (session == null) {
+            super.closeConnection();
+            return;
+        }
+        ((JmsXAResource) session.getXAResource()).closeConnectionWhenBranchesComplete(() -> {
+            try {
+                super.closeConnection();
+            } catch (JMSException e) {
+                LOG.debug("Failed to close the connection of completed XA branches: {}", e.getMessage());
+            }
+        });
     }
 
     @Override
