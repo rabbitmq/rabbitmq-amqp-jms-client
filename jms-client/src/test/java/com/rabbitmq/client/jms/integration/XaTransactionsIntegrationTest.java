@@ -799,6 +799,80 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
 
     @Test
     @Timeout(20)
+    public void testAcknowledgementsAfterControlLinkDetachAreGivenBack() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer()) {
+            Xid xid = new TestXid(1);
+
+            JmsXAConnection connection = createXAConnection(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            XASession session = connection.createXASession();
+            XAResource resource = session.getXAResource();
+
+            expectXaCoordinatorAttach(testPeer);
+            expectXaDeclare(testPeer, xid, TXN_ID_1);
+            resource.start(xid, XAResource.TMNOFLAGS);
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 2);
+            testPeer.expectDisposition(false, new TransactionalStateMatcher().withTxnId(equalTo(TXN_ID_1)));
+            testPeer.remotelyCloseLastCoordinatorLink();
+            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
+            assertNotNull(consumer.receive(3000));
+            testPeer.waitForAllHandlersToComplete(2000);
+
+            assertNotNull(consumer.receive(3000));
+
+            ModifiedMatcher failed = new ModifiedMatcher().withDeliveryFailed(equalTo(true));
+            testPeer.expectDisposition(true, failed);
+            testPeer.expectDisposition(true, failed);
+            resource.end(xid, XAResource.TMSUCCESS);
+            assertXaError(XAException.XA_RBROLLBACK, () -> resource.prepare(xid));
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testRollbackOfBranchRolledBackByControlLinkDetachEndsAssociation() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer()) {
+            Xid xid = new TestXid(1);
+
+            JmsXAConnection connection = createXAConnection(testPeer);
+
+            testPeer.expectBegin();
+            XASession session = connection.createXASession();
+            XAResource resource = session.getXAResource();
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(session.createQueue("myQueue"));
+
+            expectXaCoordinatorAttach(testPeer);
+            expectXaDeclare(testPeer, xid, TXN_ID_1);
+            testPeer.remotelyCloseLastCoordinatorLink();
+            resource.start(xid, XAResource.TMNOFLAGS);
+            testPeer.waitForAllHandlersToComplete(2000);
+
+            resource.rollback(xid);
+
+            testPeer.expectTransfer(textMessage("outside"));
+            producer.send(session.createTextMessage("outside"));
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
     public void testEndOfSuspendedBranch() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer()) {
             Xid succeeded = new TestXid(1);

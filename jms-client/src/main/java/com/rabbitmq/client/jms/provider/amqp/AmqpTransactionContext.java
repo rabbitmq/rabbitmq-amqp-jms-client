@@ -18,10 +18,8 @@ package com.rabbitmq.client.jms.provider.amqp;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.Function;
 
 import javax.transaction.xa.XAException;
@@ -260,7 +258,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
 
     private final Map<String, JmsTransactionId> xaBranches = new HashMap<>();
     // Branches that the remote peer rolled back when it detached the control link.
-    private final Set<String> rolledBackBranches = new HashSet<>();
+    private final Map<String, JmsTransactionId> rolledBackBranches = new HashMap<>();
     private boolean inUnknownBranch;
 
     /**
@@ -289,10 +287,11 @@ public class AmqpTransactionContext implements AmqpResourceParent {
         if (coordinator != null && coordinator.isClosed() && !xaBranches.isEmpty()) {
             // "If the control link is closed while there exist non-discharged transactions
             // it created, then all such transactions are immediately rolled back" [4.1]
-            rolledBackBranches.addAll(xaBranches.keySet());
+            rolledBackBranches.putAll(xaBranches);
             xaBranches.clear();
             for (AmqpConsumer consumer : txConsumers.values()) {
                 consumer.giveBackTransactedDeliveries();
+                consumer.postLostBranch();
             }
             txConsumers.clear();
             txProducers.clear();
@@ -337,7 +336,10 @@ public class AmqpTransactionContext implements AmqpResourceParent {
                     new BranchCompletion(key, result)));
                 break;
             case ROLLBACK:
-                if (txId == null && rolledBackBranches.remove(key)) {
+                if (txId == null && rolledBackBranches.containsKey(key)) {
+                    if (rolledBackBranches.remove(key).equals(current)) {
+                        setCurrent(null);
+                    }
                     result.onSuccess();
                     break;
                 }
@@ -396,7 +398,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
     }
 
     private ProviderXaException unknownBranch(String key, JmsXaRequest xaRequest) {
-        if (rolledBackBranches.remove(key)) {
+        if (rolledBackBranches.remove(key) != null) {
             return new ProviderXaException(XAException.XA_RBROLLBACK,
                 "Branch rolled back when the control link was detached " + xaRequest);
         }
