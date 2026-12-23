@@ -2405,6 +2405,10 @@ public class TestAmqpPeer implements AutoCloseable
     }
 
     public void expectDischarge(Binary txnId, boolean dischargeState, ListDescribedType responseState) {
+        expectDischarge(txnId, dischargeState, responseState, 0);
+    }
+
+    public void expectDischarge(Binary txnId, boolean dischargeState, ListDescribedType responseState, long responseDelay) {
         // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
         // and reply with given response and settled disposition to indicate the outcome.
         Discharge discharge = new Discharge();
@@ -2414,7 +2418,7 @@ public class TestAmqpPeer implements AutoCloseable
         TransferPayloadCompositeMatcher dischargeMatcher = new TransferPayloadCompositeMatcher();
         dischargeMatcher.setMessageContentMatcher(new EncodedAmqpValueMatcher(discharge));
 
-        expectTransfer(dischargeMatcher, nullValue(), responseState, true);
+        expectTransfer(dischargeMatcher, nullValue(), false, true, responseState, true, 0, responseDelay);
     }
 
     public void expectDischargeButDoNotRespond(Binary txnId, boolean dischargeState) {

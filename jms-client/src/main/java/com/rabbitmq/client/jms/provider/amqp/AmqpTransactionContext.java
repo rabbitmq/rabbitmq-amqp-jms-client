@@ -720,6 +720,9 @@ public class AmqpTransactionContext implements AmqpResourceParent {
 
         @Override
         public void onFailure(ProviderException result) {
+            if (complete) {
+                return;
+            }
             complete = true;
             cleanup(result);
             request.onFailure(result);
@@ -727,6 +730,9 @@ public class AmqpTransactionContext implements AmqpResourceParent {
 
         @Override
         public void onSuccess() {
+            if (complete) {
+                return;
+            }
             complete = true;
             cleanup(null);
             request.onSuccess();

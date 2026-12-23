@@ -1716,6 +1716,64 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
     @Test
     @Timeout(20)
+    public void testDischargeOutcomeAfterTimeoutLeavesNextTransactionAlone() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            JmsConnection connection = (JmsConnection) testFixture.establishConnecton(testPeer);
+            connection.setRequestTimeout(1000);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+            MessageConsumer consumer = session.createConsumer(queue);
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId1);
+            expectTransactionalTransfer(testPeer, txnId1);
+
+            producer.send(session.createMessage());
+
+            testPeer.waitForAllHandlersToComplete(3000);
+
+            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
+            testPeer.expectDischarge(txnId1, false, new Accepted(), 1500);
+            testPeer.expectDeclare(txnId2);
+            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
+            stateMatcher.withTxnId(equalTo(txnId2));
+            stateMatcher.withOutcome(new AcceptedMatcher());
+            testPeer.expectDisposition(false, stateMatcher);
+
+            try {
+                session.commit();
+                fail("Should have timed out waiting for discharge.");
+            } catch (JmsOperationTimedOutException jmsEx) {
+            }
+
+            assertNotNull(consumer.receive(3000));
+
+            testPeer.waitForAllHandlersToComplete(3000);
+
+            testPeer.expectDischarge(txnId2, false);
+            testPeer.expectDisposition(true, stateMatcher);
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
     public void testTransactionCommitTimesOutAndNextDeclareTimesOut() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
             JmsConnection connection = (JmsConnection) testFixture.establishConnecton(testPeer);
