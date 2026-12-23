@@ -34,6 +34,7 @@ import com.rabbitmq.client.jms.provider.exceptions.ProviderXaException;
 import com.rabbitmq.client.jms.provider.AsyncResult;
 import com.rabbitmq.client.jms.provider.NoOpAsyncResult;
 import com.rabbitmq.client.jms.provider.ProviderException;
+import com.rabbitmq.client.jms.provider.WrappedAsyncResult;
 import com.rabbitmq.client.jms.provider.amqp.builders.AmqpTransactionCoordinatorBuilder;
 import com.rabbitmq.client.jms.provider.exceptions.ProviderIllegalStateException;
 import com.rabbitmq.client.jms.provider.exceptions.ProviderTransactionRolledBackException;
@@ -345,8 +346,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
                     break;
                 }
                 if (txId == null) {
-                    withXaCoordinator(result, () -> coordinator.xaRollback(xaRequest.getXid(), xaRequest,
-                        new XaCompletion(result)));
+                    withXaCoordinator(result, () -> coordinator.xaRollback(xaRequest.getXid(), xaRequest, result));
                     break;
                 }
                 if (txId.equals(current)) {
@@ -357,16 +357,13 @@ public class AmqpTransactionContext implements AmqpResourceParent {
                     new BranchCompletion(key, result)));
                 break;
             case COMMIT:
-                withXaCoordinator(result, () -> coordinator.xaCommit(xaRequest.getXid(), xaRequest,
-                    new XaCompletion(result)));
+                withXaCoordinator(result, () -> coordinator.xaCommit(xaRequest.getXid(), xaRequest, result));
                 break;
             case FORGET:
-                withXaCoordinator(result, () -> coordinator.xaForget(xaRequest.getXid(), xaRequest,
-                    new XaCompletion(result)));
+                withXaCoordinator(result, () -> coordinator.xaForget(xaRequest.getXid(), xaRequest, result));
                 break;
             case RECOVER:
-                withXaCoordinator(result, () -> coordinator.xaRecover(xaRequest.getStartAfter(), xaRequest,
-                    new XaCompletion(result)));
+                withXaCoordinator(result, () -> coordinator.xaRecover(xaRequest.getStartAfter(), xaRequest, result));
                 break;
             case GET_TIMEOUT:
                 withXaCoordinator(result, () -> {
@@ -381,7 +378,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
 
     private void xaStart(final JmsXaRequest xaRequest, final AsyncResult result) {
         final JmsTransactionId txId = xaRequest.getTransactionId();
-        withXaCoordinator(result, () -> coordinator.xaDeclare(txId, xaRequest.getXid(), xaRequest, new XaCompletion(result) {
+        withXaCoordinator(result, () -> coordinator.xaDeclare(txId, xaRequest.getXid(), xaRequest, new WrappedAsyncResult(result) {
             @Override
             public void onSuccess() {
                 // A reply after the request has timed out does not associate the session.
@@ -501,36 +498,9 @@ public class AmqpTransactionContext implements AmqpResourceParent {
     }
 
     /**
-     * Passes the outcome of a request to the coordinator on to the original request.
-     */
-    private static class XaCompletion implements AsyncResult {
-
-        private final AsyncResult request;
-
-        private XaCompletion(AsyncResult request) {
-            this.request = request;
-        }
-
-        @Override
-        public void onSuccess() {
-            request.onSuccess();
-        }
-
-        @Override
-        public void onFailure(ProviderException result) {
-            request.onFailure(result);
-        }
-
-        @Override
-        public boolean isComplete() {
-            return request.isComplete();
-        }
-    }
-
-    /**
      * Ends the transaction of a branch of this session that has not been prepared.
      */
-    private final class BranchCompletion extends XaCompletion {
+    private final class BranchCompletion extends WrappedAsyncResult {
 
         private final String key;
 

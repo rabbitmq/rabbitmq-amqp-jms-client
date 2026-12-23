@@ -20,7 +20,6 @@ import javax.transaction.xa.XAResource;
 
 import jakarta.jms.JMSException;
 import jakarta.jms.Session;
-import jakarta.jms.TransactionInProgressException;
 import jakarta.jms.XASession;
 
 import com.rabbitmq.client.jms.meta.JmsSessionId;
@@ -86,15 +85,16 @@ public class JmsXASession extends JmsSession implements XASession {
         return true;
     }
 
+    // Unlike `JmsSession`, this does not suspend the consumers first.
     @Override
     public void commit() throws JMSException {
         checkClosed();
-        throw new TransactionInProgressException("A session of an XA connection cannot commit, the transaction manager does");
+        getTransactionContext().commit();
     }
 
     @Override
     public void rollback() throws JMSException {
         checkClosed();
-        throw new TransactionInProgressException("A session of an XA connection cannot roll back, the transaction manager does");
+        getTransactionContext().rollback();
     }
 }

@@ -239,25 +239,7 @@ public class JmsConnectionFactory extends JNDIStorable implements ConnectionFact
 
     @Override
     public XAConnection createXAConnection(String username, String password) throws JMSException {
-        JmsXAConnection connection = null;
-
-        try {
-            JmsConnectionInfo connectionInfo = configureConnectionInfo(username, password);
-            Provider provider = createProvider(remoteURI);
-
-            connection = new JmsXAConnection(connectionInfo, provider);
-            connection.setExceptionListener(exceptionListener);
-            connection.connect();
-        } catch (Exception e) {
-            if (connection != null) {
-                try {
-                    connection.close();
-                } catch (Throwable ignored) {}
-            }
-            throw JmsExceptionSupport.create(e);
-        }
-
-        return connection;
+        return connectXA(username, password, JmsXAConnection::new);
     }
 
     @Override
@@ -267,25 +249,7 @@ public class JmsConnectionFactory extends JNDIStorable implements ConnectionFact
 
     @Override
     public XAQueueConnection createXAQueueConnection(String username, String password) throws JMSException {
-        JmsXAQueueConnection connection = null;
-
-        try {
-            JmsConnectionInfo connectionInfo = configureConnectionInfo(username, password);
-            Provider provider = createProvider(remoteURI);
-
-            connection = new JmsXAQueueConnection(connectionInfo, provider);
-            connection.setExceptionListener(exceptionListener);
-            connection.connect();
-        } catch (Exception e) {
-            if (connection != null) {
-                try {
-                    connection.close();
-                } catch (Throwable ignored) {}
-            }
-            throw JmsExceptionSupport.create(e);
-        }
-
-        return connection;
+        return connectXA(username, password, JmsXAQueueConnection::new);
     }
 
     @Override
@@ -295,13 +259,21 @@ public class JmsConnectionFactory extends JNDIStorable implements ConnectionFact
 
     @Override
     public XATopicConnection createXATopicConnection(String username, String password) throws JMSException {
-        JmsXATopicConnection connection = null;
+        return connectXA(username, password, JmsXATopicConnection::new);
+    }
+
+    private interface XAConnectionConstructor<T extends JmsConnection> {
+        T create(JmsConnectionInfo connectionInfo, Provider provider) throws JMSException;
+    }
+
+    private <T extends JmsConnection> T connectXA(String username, String password, XAConnectionConstructor<T> constructor) throws JMSException {
+        T connection = null;
 
         try {
             JmsConnectionInfo connectionInfo = configureConnectionInfo(username, password);
             Provider provider = createProvider(remoteURI);
 
-            connection = new JmsXATopicConnection(connectionInfo, provider);
+            connection = constructor.create(connectionInfo, provider);
             connection.setExceptionListener(exceptionListener);
             connection.connect();
         } catch (Exception e) {

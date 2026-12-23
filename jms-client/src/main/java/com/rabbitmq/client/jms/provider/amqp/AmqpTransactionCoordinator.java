@@ -19,6 +19,7 @@ package com.rabbitmq.client.jms.provider.amqp;
 import java.nio.BufferOverflowException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ScheduledFuture;
@@ -29,6 +30,7 @@ import javax.transaction.xa.Xid;
 import com.rabbitmq.client.jms.meta.JmsConnectionInfo;
 import com.rabbitmq.client.jms.meta.JmsSessionInfo;
 import com.rabbitmq.client.jms.meta.JmsTransactionId;
+import com.rabbitmq.client.jms.meta.JmsXaRequest;
 import com.rabbitmq.client.jms.provider.AsyncResult;
 import com.rabbitmq.client.jms.provider.ProviderException;
 import com.rabbitmq.client.jms.provider.exceptions.ProviderExceptionSupport;
@@ -36,22 +38,21 @@ import com.rabbitmq.client.jms.provider.exceptions.ProviderIllegalStateException
 import com.rabbitmq.client.jms.provider.exceptions.ProviderOperationTimedOutException;
 import com.rabbitmq.client.jms.provider.exceptions.ProviderTransactionInDoubtException;
 import com.rabbitmq.client.jms.provider.exceptions.ProviderTransactionRolledBackException;
+import com.rabbitmq.client.jms.provider.exceptions.ProviderXaException;
 import org.apache.qpid.proton.amqp.Binary;
 import org.apache.qpid.proton.amqp.DescribedType;
 import org.apache.qpid.proton.amqp.Symbol;
 import org.apache.qpid.proton.amqp.UnsignedInteger;
 import org.apache.qpid.proton.amqp.messaging.Accepted;
-import org.apache.qpid.proton.amqp.messaging.Modified;
-import org.apache.qpid.proton.amqp.transaction.GlobalTxId;
-import org.apache.qpid.proton.amqp.transport.ErrorCondition;
-import com.rabbitmq.client.jms.meta.JmsXaRequest;
-import com.rabbitmq.client.jms.provider.exceptions.ProviderXaException;
 import org.apache.qpid.proton.amqp.messaging.AmqpValue;
+import org.apache.qpid.proton.amqp.messaging.Modified;
 import org.apache.qpid.proton.amqp.messaging.Rejected;
 import org.apache.qpid.proton.amqp.transaction.Declare;
 import org.apache.qpid.proton.amqp.transaction.Declared;
 import org.apache.qpid.proton.amqp.transaction.Discharge;
+import org.apache.qpid.proton.amqp.transaction.GlobalTxId;
 import org.apache.qpid.proton.amqp.transport.DeliveryState;
+import org.apache.qpid.proton.amqp.transport.ErrorCondition;
 import org.apache.qpid.proton.engine.Delivery;
 import org.apache.qpid.proton.engine.Sender;
 import org.apache.qpid.proton.message.Message;
@@ -68,6 +69,18 @@ public class AmqpTransactionCoordinator extends AmqpAbstractResource<JmsSessionI
 
     private static final Boolean ROLLBACK_MARKER = Boolean.FALSE;
     private static final Boolean COMMIT_MARKER = Boolean.TRUE;
+
+    private static final Symbol XA_XID = Symbol.valueOf("rabbitmq:xid");
+    private static final Symbol XA_ANN_XIDS = Symbol.valueOf("x-opt-rabbitmq-xids");
+    private static final Symbol XA_ANN_MORE = Symbol.valueOf("x-opt-rabbitmq-more");
+    private static final Symbol TXN_ROLLBACK = Symbol.valueOf("amqp:transaction:rollback");
+    private static final Symbol TXN_TIMEOUT = Symbol.valueOf("amqp:transaction:timeout");
+    private static final Symbol TXN_UNKNOWN_ID = Symbol.valueOf("amqp:transaction:unknown-id");
+    private static final Symbol XA_DUPLICATE_ID = Symbol.valueOf("rabbitmq:xa:duplicate-id");
+    private static final Symbol XA_PROTOCOL_ERROR = Symbol.valueOf("rabbitmq:xa:protocol-error");
+    private static final Symbol XA_HEURISTIC_ROLLBACK = Symbol.valueOf("rabbitmq:xa:heuristic-rollback");
+    private static final Symbol XA_HEURISTIC_COMMIT = Symbol.valueOf("rabbitmq:xa:heuristic-commit");
+    private static final Symbol INVALID_FIELD = Symbol.valueOf("amqp:invalid-field");
 
     private final byte[] OUTBOUND_BUFFER = new byte[64];
 
@@ -209,18 +222,6 @@ public class AmqpTransactionCoordinator extends AmqpAbstractResource<JmsSessionI
     }
 
     //----- XA ---------------------------------------------------------------//
-
-    private static final Symbol XA_XID = Symbol.valueOf("rabbitmq:xid");
-    private static final Symbol XA_ANN_XIDS = Symbol.valueOf("x-opt-rabbitmq-xids");
-    private static final Symbol XA_ANN_MORE = Symbol.valueOf("x-opt-rabbitmq-more");
-    private static final Symbol TXN_ROLLBACK = Symbol.valueOf("amqp:transaction:rollback");
-    private static final Symbol TXN_TIMEOUT = Symbol.valueOf("amqp:transaction:timeout");
-    private static final Symbol TXN_UNKNOWN_ID = Symbol.valueOf("amqp:transaction:unknown-id");
-    private static final Symbol XA_DUPLICATE_ID = Symbol.valueOf("rabbitmq:xa:duplicate-id");
-    private static final Symbol XA_PROTOCOL_ERROR = Symbol.valueOf("rabbitmq:xa:protocol-error");
-    private static final Symbol XA_HEURISTIC_ROLLBACK = Symbol.valueOf("rabbitmq:xa:heuristic-rollback");
-    private static final Symbol XA_HEURISTIC_COMMIT = Symbol.valueOf("rabbitmq:xa:heuristic-commit");
-    private static final Symbol INVALID_FIELD = Symbol.valueOf("amqp:invalid-field");
 
     /**
      * Declares a transaction that is the branch of a global transaction.
@@ -437,6 +438,31 @@ public class AmqpTransactionCoordinator extends AmqpAbstractResource<JmsSessionI
         @Override
         public byte[] getBranchQualifier() {
             return branchQualifier;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            if (!(other instanceof BranchId)) {
+                return false;
+            }
+            BranchId that = (BranchId) other;
+            return formatId == that.formatId
+                && Arrays.equals(globalTransactionId, that.globalTransactionId)
+                && Arrays.equals(branchQualifier, that.branchQualifier);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * (31 * formatId + Arrays.hashCode(globalTransactionId)) + Arrays.hashCode(branchQualifier);
+        }
+
+        @Override
+        public String toString() {
+            Base64.Encoder encoder = Base64.getEncoder();
+            return formatId + ":" + encoder.encodeToString(globalTransactionId) + ":" + encoder.encodeToString(branchQualifier);
         }
     }
 
