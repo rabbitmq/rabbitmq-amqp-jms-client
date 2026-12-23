@@ -68,6 +68,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
     private final List<AsyncResult> awaitingAttach = new ArrayList<>();
     private boolean declaring;
     private ProviderException declareFailure;
+    private ProviderException sessionClosure;
 
     /**
      * Creates a new AmqpTransactionContext instance.
@@ -440,6 +441,11 @@ public class AmqpTransactionContext implements AmqpResourceParent {
 
     private void withCoordinator(final AsyncResult request, final Action action,
                                  final Function<ProviderException, ProviderException> attachFailure) {
+        if (sessionClosure != null) {
+            request.onFailure(sessionClosure);
+            return;
+        }
+
         if (coordinator != null && !coordinator.isClosed()) {
             run(request, action);
             return;
@@ -655,6 +661,27 @@ public class AmqpTransactionContext implements AmqpResourceParent {
         // We don't clear the coordinator link so that we can refer to it
         // to check if the current TX has failed due to link closed during
         // normal operations.
+    }
+
+    /**
+     * Fails the operations that wait for the remote peer, which does not answer on a closed session.
+     *
+     * @param provider
+     *        the provider of the session.
+     * @param cause
+     *        the reason of the closure, or null if the session was closed locally.
+     */
+    void handleSessionClosure(AmqpProvider provider, ProviderException cause) {
+        if (sessionClosure != null) {
+            return;
+        }
+        sessionClosure = cause != null ? cause : new ProviderIllegalStateException("The session is closed");
+        for (AsyncResult waiting : takeAwaitingAttach()) {
+            waiting.onFailure(sessionClosure);
+        }
+        if (coordinator != null) {
+            coordinator.handleResourceClosure(provider, sessionClosure);
+        }
     }
 
     @Override

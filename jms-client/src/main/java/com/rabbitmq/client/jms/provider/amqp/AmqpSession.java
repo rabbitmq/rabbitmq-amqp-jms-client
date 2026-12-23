@@ -236,6 +236,10 @@ public class AmqpSession extends AmqpAbstractResource<JmsSessionInfo, Session> i
 
     @Override
     public void handleResourceClosure(AmqpProvider provider, ProviderException error) {
+        if (txContext != null) {
+            txContext.handleSessionClosure(provider, error);
+        }
+
         List<AmqpConsumer> consumerList = new ArrayList<>(consumers.values());
         for (AmqpConsumer consumer : consumerList) {
             consumer.handleResourceClosure(provider, error);

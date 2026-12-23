@@ -28,6 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -82,6 +83,8 @@ import org.apache.qpid.proton.amqp.Symbol;
 import org.apache.qpid.proton.amqp.UnsignedInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1832,6 +1835,82 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectDischarge(txnId2, false);
             testPeer.expectDisposition(true, stateMatcher);
             session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    private enum Work { RECEIVE, SEND, COMMIT }
+
+    @Test
+    @Timeout(20)
+    public void testReceiveFailsWhenConnectionDropsDuringDeclare() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
+
+            testPeer.expectDeclareButDoNotRespond();
+            testPeer.dropAfterLastHandler();
+
+            assertThrows(JMSException.class, () -> consumer.receive(3000));
+
+            testPeer.waitForAllHandlersToComplete(1000);
+            connection.close();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Work.class)
+    @Timeout(20)
+    public void testSessionEndedDuringTransactionControlUnblocksWork(Work work) throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+            MessageConsumer consumer = session.createConsumer(queue);
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            if (work == Work.COMMIT) {
+                Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+                testPeer.expectDeclare(txnId);
+                expectTransactionalTransfer(testPeer, txnId);
+                producer.send(session.createMessage());
+                testPeer.expectDischargeButDoNotRespond(txnId, false);
+            } else {
+                testPeer.expectDeclareButDoNotRespond();
+            }
+            testPeer.remotelyEndLastOpenedSession(true);
+
+            // The work either fails or is dropped with the transaction, so the commit always fails.
+            assertThrows(JMSException.class, () -> {
+                if (work == Work.RECEIVE) {
+                    consumer.receive(3000);
+                } else if (work == Work.SEND) {
+                    producer.send(session.createMessage());
+                }
+                session.commit();
+            });
+
+            testPeer.waitForAllHandlersToComplete(1000);
 
             testPeer.expectClose();
             connection.close();

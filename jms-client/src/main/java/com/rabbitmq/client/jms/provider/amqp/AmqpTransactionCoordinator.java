@@ -86,6 +86,8 @@ public class AmqpTransactionCoordinator extends AmqpAbstractResource<JmsSessionI
 
     private final AmqpTransferTagGenerator tagGenerator = new AmqpTransferTagGenerator();
 
+    private boolean sessionClosed;
+
     public AmqpTransactionCoordinator(JmsSessionInfo resourceInfo, Sender endpoint, AmqpResourceParent parent) {
         super(resourceInfo, endpoint, parent);
     }
@@ -469,25 +471,22 @@ public class AmqpTransactionCoordinator extends AmqpAbstractResource<JmsSessionI
     //----- Base class overrides ---------------------------------------------//
 
     @Override
+    public boolean isClosed() {
+        return sessionClosed || super.isClosed();
+    }
+
+    @Override
+    public void handleResourceClosure(AmqpProvider provider, ProviderException cause) {
+        sessionClosed = true;
+        failPendingOperations(cause);
+    }
+
+    @Override
     public void closeResource(AmqpProvider provider, ProviderException cause, boolean localClose) {
 
         // Alert any pending operation that the link failed to complete the pending
         // begin / commit / rollback operation.
-        ErrorCondition remoteError = getEndpoint().getRemoteCondition();
-        Delivery pending = getEndpoint().head();
-        while (pending != null) {
-            Delivery nextPending = pending.next();
-            if (pending.getContext() != null && pending.getContext() instanceof OperationContext) {
-                OperationContext context = (OperationContext) pending.getContext();
-                if (completesBranch(context.getXaRequest()) && remoteError != null && remoteError.getCondition() != null) {
-                    context.request.onFailure(toXaException(remoteError));
-                } else {
-                    context.request.onFailure(cause);
-                }
-            }
-
-            pending = nextPending;
-        }
+        failPendingOperations(cause);
 
         // Override the base class version because we do not want to propagate
         // an error up to the client if remote close happens as that is an
@@ -504,6 +503,24 @@ public class AmqpTransactionCoordinator extends AmqpAbstractResource<JmsSessionI
         }
 
         LOG.debug("Transaction Coordinator link {} was remotely closed", getResourceInfo());
+    }
+
+    private void failPendingOperations(ProviderException cause) {
+        ErrorCondition remoteError = getEndpoint().getRemoteCondition();
+        Delivery pending = getEndpoint().head();
+        while (pending != null) {
+            Delivery nextPending = pending.next();
+            if (pending.getContext() != null && pending.getContext() instanceof OperationContext) {
+                OperationContext context = (OperationContext) pending.getContext();
+                if (completesBranch(context.getXaRequest()) && remoteError != null && remoteError.getCondition() != null) {
+                    context.request.onFailure(toXaException(remoteError));
+                } else {
+                    context.request.onFailure(cause);
+                }
+            }
+
+            pending = nextPending;
+        }
     }
 
     /**

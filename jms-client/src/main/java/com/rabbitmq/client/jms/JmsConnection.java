@@ -801,8 +801,13 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
 
         try {
             ProviderFuture request = provider.newProviderFuture(synchronization);
-            provider.acknowledge(envelope, ackType, request);
-            request.sync();
+            requests.put(request, request);
+            try {
+                provider.acknowledge(envelope, ackType, request);
+                request.sync();
+            } finally {
+                requests.remove(request);
+            }
         } catch (Exception ioe) {
             throw JmsExceptionSupport.create(ioe);
         }
