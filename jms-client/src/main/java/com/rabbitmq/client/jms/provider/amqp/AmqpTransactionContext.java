@@ -66,6 +66,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
     private AmqpTransactionCoordinator coordinator;
 
     private final List<Runnable> awaitingDeclare = new ArrayList<>();
+    private final List<AsyncResult> awaitingAttach = new ArrayList<>();
     private boolean declaring;
     private ProviderException declareFailure;
 
@@ -439,29 +440,61 @@ public class AmqpTransactionContext implements AmqpResourceParent {
 
     private void withCoordinator(final AsyncResult request, final Action action,
                                  final Function<ProviderException, ProviderException> attachFailure) {
-        if (coordinator == null || coordinator.isClosed()) {
-            AmqpTransactionCoordinatorBuilder builder =
-                new AmqpTransactionCoordinatorBuilder(this, resourceInfo);
-            builder.buildResource(new AsyncResult() {
-
-                @Override
-                public void onSuccess() {
-                    run(request, action);
-                }
-
-                @Override
-                public void onFailure(ProviderException result) {
-                    request.onFailure(attachFailure.apply(result));
-                }
-
-                @Override
-                public boolean isComplete() {
-                    return request.isComplete();
-                }
-            });
-        } else {
+        if (coordinator != null && !coordinator.isClosed()) {
             run(request, action);
+            return;
         }
+
+        awaitingAttach.add(new AsyncResult() {
+
+            @Override
+            public void onSuccess() {
+                run(request, action);
+            }
+
+            @Override
+            public void onFailure(ProviderException result) {
+                request.onFailure(attachFailure.apply(result));
+            }
+
+            @Override
+            public boolean isComplete() {
+                return request.isComplete();
+            }
+        });
+        if (awaitingAttach.size() > 1) {
+            return;
+        }
+
+        // A second attach would reuse the link of the first one, so the requests share one.
+        AmqpTransactionCoordinatorBuilder builder = new AmqpTransactionCoordinatorBuilder(this, resourceInfo);
+        builder.buildResource(new AsyncResult() {
+
+            @Override
+            public void onSuccess() {
+                for (AsyncResult waiting : takeAwaitingAttach()) {
+                    waiting.onSuccess();
+                }
+            }
+
+            @Override
+            public void onFailure(ProviderException result) {
+                for (AsyncResult waiting : takeAwaitingAttach()) {
+                    waiting.onFailure(result);
+                }
+            }
+
+            @Override
+            public boolean isComplete() {
+                return awaitingAttach.isEmpty();
+            }
+        });
+    }
+
+    private List<AsyncResult> takeAwaitingAttach() {
+        List<AsyncResult> waiting = new ArrayList<>(awaitingAttach);
+        awaitingAttach.clear();
+        return waiting;
     }
 
     /**

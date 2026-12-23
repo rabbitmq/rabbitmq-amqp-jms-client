@@ -34,6 +34,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import javax.transaction.xa.XAException;
@@ -962,6 +965,37 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
 
     @Test
     @Timeout(20)
+    public void testConcurrentXaRequestsWaitForOneCoordinatorAttach() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer()) {
+            Xid xid = new TestXid(1);
+
+            JmsXAConnection connection = createXAConnection(testPeer, "jms.xaRequestTimeout=5000");
+
+            testPeer.expectBegin();
+            XASession session = connection.createXASession();
+            XAResource resource = session.getXAResource();
+
+            expectXaCoordinatorAttach(testPeer, UnsignedInteger.valueOf(1800), 500);
+            testPeer.expectTransfer(new ControlMatcher(XA_RECOVER), nullValue(), recovered(XIDS, MORE, xid, false), true);
+
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                Future<Xid[]> recovered = executor.submit(() -> resource.recover(XAResource.TMSTARTRSCAN));
+                assertEquals(1800, resource.getTransactionTimeout());
+                assertEquals(1, recovered.get(3, TimeUnit.SECONDS).length);
+            } finally {
+                executor.shutdownNow();
+            }
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
     public void testRecoverReadsEveryPage() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer()) {
             Xid first = new TestXid(1);
@@ -1093,6 +1127,10 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
     }
 
     private static void expectXaCoordinatorAttach(TestAmqpPeer peer, Object timeout) {
+        expectXaCoordinatorAttach(peer, timeout, 0);
+    }
+
+    private static void expectXaCoordinatorAttach(TestAmqpPeer peer, Object timeout, long responseDelay) {
         CoordinatorMatcher coordinator = new CoordinatorMatcher()
             .withCapabilities(arrayContaining(TxnCapability.LOCAL_TXN, XA_CAPABILITY));
         AttachMatcher attach = new AttachMatcher()
@@ -1104,7 +1142,7 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
             properties.put(Symbol.valueOf("rabbitmq:transaction-timeout"), timeout);
             reply.setProperties(properties);
         }
-        peer.expectSenderAttach(attach, reply, false, false, false, 0, 100, null, null);
+        peer.expectSenderAttach(attach, reply, false, false, responseDelay > 0, responseDelay, 100, null, null);
     }
 
     private static void expectXaDeclare(TestAmqpPeer peer, Xid xid, Binary txnId) {
