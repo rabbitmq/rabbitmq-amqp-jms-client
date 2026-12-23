@@ -357,16 +357,14 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
         if (!delivery.remotelySettled()) {
             if (session.isTransacted() && !getResourceInfo().isBrowser()) {
                 final AmqpTransactionContext context = session.getTransactionContext();
-                if (session.isTransactionInDoubt() && !context.isDeclareFailed()) {
-                    if (session.getResourceInfo().isXa()) {
-                        lostBranchDeliveries.add(delivery);
-                        context.registerTxConsumer(this);
-                    }
+                if (session.getResourceInfo().isXa() && session.isTransactionInDoubt()) {
+                    lostBranchDeliveries.add(delivery);
+                    context.registerTxConsumer(this);
                     LOG.trace("Skipping ack of message {} in failed transaction.", envelope);
                     return;
                 }
 
-                if (context.isDeclareFailed()) {
+                if (context.isDeclareFailed() || session.isTransactionInDoubt()) {
                     // The remote peer has not seen the acknowledgement, so a rollback delivers the message again.
                     transacted = true;
                 } else if (context.getAmqpTransactionId() != null) {

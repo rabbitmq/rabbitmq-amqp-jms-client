@@ -1186,6 +1186,74 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
     @Test
     @Timeout(20)
+    public void testAcknowledgementsAfterCoordinatorRemotelyClosedAreDeliveredAgain() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
+                                                       2, false, false, greaterThan(UnsignedInteger.ZERO), 1, false, true);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
+            stateMatcher.withTxnId(equalTo(txnId));
+            stateMatcher.withOutcome(new AcceptedMatcher());
+            testPeer.expectDisposition(false, stateMatcher);
+            testPeer.remotelyCloseLastCoordinatorLink();
+
+            MessageConsumer consumer = session.createConsumer(queue);
+            Message message = consumer.receive(3000);
+            assertNotNull(message);
+            assertEquals(0, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+            testPeer.waitForAllHandlersToComplete(2000);
+
+            message = consumer.receive(3000);
+            assertNotNull(message);
+            assertEquals(1, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+
+            testPeer.expectCoordinatorAttach();
+            try {
+                session.commit();
+                fail("Transaction should have rolled back");
+            } catch (TransactionRolledBackException ex) {
+            }
+
+            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
+            testPeer.expectDeclare(txnId2);
+            TransactionalStateMatcher stateMatcher2 = new TransactionalStateMatcher();
+            stateMatcher2.withTxnId(equalTo(txnId2));
+            stateMatcher2.withOutcome(new AcceptedMatcher());
+            testPeer.expectDisposition(false, stateMatcher2);
+            testPeer.expectDisposition(false, stateMatcher2);
+            for (int i = 0; i < 2; i++) {
+                message = consumer.receive(3000);
+                assertNotNull(message);
+                assertEquals(i, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+                assertTrue(message.getJMSRedelivered());
+            }
+
+            testPeer.expectDischarge(txnId2, false);
+            testPeer.expectDisposition(true, stateMatcher2);
+            testPeer.expectDisposition(true, stateMatcher2);
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
     public void testRollbackErrorWhenCoordinatorRemotelyClosed() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
             Connection connection = testFixture.establishConnecton(testPeer);

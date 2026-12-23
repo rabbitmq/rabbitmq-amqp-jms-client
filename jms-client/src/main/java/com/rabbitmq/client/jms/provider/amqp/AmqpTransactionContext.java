@@ -201,6 +201,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
             } else if (!transactionInfo.isInDoubt() && current != null) {
                 throw new ProviderIllegalStateException("Attempt to rollback a transaction other than the current one");
             } else {
+                postRollback();
                 request.onSuccess();
                 return;
             }
