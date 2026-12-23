@@ -2465,6 +2465,45 @@ public class SessionIntegrationTest extends QpidJmsTestCase {
 
     @Test
     @Timeout(20)
+    public void testRecoverDoesNotRedeliverMessageReleasedByPeer() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            Session session = connection.createSession(false, Session.CLIENT_ACKNOWLEDGE);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
+                                                       2, false, false, notNullValue(UnsignedInteger.class), 1, false, true);
+            testPeer.remotelyReleaseDelivery(1);
+            MessageConsumer consumer = session.createConsumer(queue);
+            assertNotNull(consumer.receive(3000));
+            assertNotNull(consumer.receive(3000));
+
+            // The client has handled the release once it gets the reply to the attach.
+            testPeer.expectSenderAttach();
+            session.createProducer(queue);
+
+            testPeer.expectDispositionThatIsReleasedAndSettled();
+            session.recover();
+
+            Message message = consumer.receive(3000);
+            assertNotNull(message);
+            assertEquals(1, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+            testPeer.expectDisposition(true, new AcceptedMatcher());
+            message.acknowledge();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
     public void testRecoveredClientAckSessionWithDurableSubscriber() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
             Connection connection = testFixture.establishConnecton(testPeer, false, "?jms.clientID=myClientId", null, null, false);

@@ -474,7 +474,9 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
             }
 
             JmsInboundMessageDispatch envelope = (JmsInboundMessageDispatch) current.getContext();
-            if (envelope.isDelivered()) {
+            if (envelope.isDelivered() && envelope.isReleased()) {
+                handleDisposition(envelope, current, Released.getInstance());
+            } else if (envelope.isDelivered()) {
                 envelope.getMessage().getFacade().setRedeliveryCount(
                     envelope.getMessage().getFacade().getRedeliveryCount() + 1);
                 envelope.setEnqueueFirst(true);
@@ -559,6 +561,12 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
     public void processDeliveryUpdates(AmqpProvider provider, Delivery delivery) throws ProviderException {
         if (delivery.getDefaultDeliveryState() == null){
             delivery.setDefaultDeliveryState(Released.getInstance());
+        }
+
+        if (delivery.getRemoteState() instanceof Released && delivery.getContext() instanceof JmsInboundMessageDispatch) {
+            // The remote peer delivers no more messages after a consumer timeout until we
+            // settle the released ones, which we do instead of delivering them.
+            ((JmsInboundMessageDispatch) delivery.getContext()).setReleased(true);
         }
 
         if (delivery.isReadable() && !delivery.isPartial()) {
@@ -776,6 +784,11 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
                 Delivery delivery = reverseIterator.previous();
                 if (delivery.getContext() instanceof JmsInboundMessageDispatch) {
                     JmsInboundMessageDispatch envelope = (JmsInboundMessageDispatch) delivery.getContext();
+                    if (envelope.isReleased()) {
+                        delivery.disposition(Released.getInstance());
+                        delivery.settle();
+                        continue;
+                    }
                     envelope.getMessage().getFacade().setRedeliveryCount(
                         envelope.getMessage().getFacade().getRedeliveryCount() + 1);
                     envelope.setEnqueueFirst(true);

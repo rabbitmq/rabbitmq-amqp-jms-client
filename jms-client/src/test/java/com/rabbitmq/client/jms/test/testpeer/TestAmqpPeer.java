@@ -2588,6 +2588,22 @@ public class TestAmqpPeer implements AutoCloseable
         return new Source(sourceFields.toArray());
     }
 
+    public void remotelyReleaseDelivery(int deliveryId) {
+        synchronized (_handlersLock) {
+            CompositeAmqpPeerRunnable comp = insertCompsiteActionForLastHandler();
+
+            DispositionFrame disposition = new DispositionFrame()
+                .setRole(Role.SENDER)
+                .setFirst(UnsignedInteger.valueOf(deliveryId))
+                .setSettled(false)
+                .setState(new Released());
+
+            FrameSender frameSender = new FrameSender(this, FrameType.AMQP, -1, disposition, null);
+            frameSender.setValueProvider(() -> frameSender.setChannel(_lastInitiatedChannel));
+            comp.add(frameSender);
+        }
+    }
+
     public void remotelyEndLastOpenedSession(boolean expectEndResponse) {
         remotelyEndLastOpenedSession(expectEndResponse, 0, null, null);
     }

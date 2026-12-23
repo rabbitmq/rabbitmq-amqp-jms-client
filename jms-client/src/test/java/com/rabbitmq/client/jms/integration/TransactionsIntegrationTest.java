@@ -87,6 +87,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -940,6 +941,102 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 assertEquals(i, received.poll(3, TimeUnit.SECONDS));
             }
             testPeer.waitForAllHandlersToComplete(3000);
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    // RabbitMQ releases the messages of a consumer that timed out, and delivers
+    // no more messages to it until the client has settled them.
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    @Timeout(20)
+    public void testPrefetchedMessageReleasedByPeerIsNotDelivered(boolean listener) throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            Session session = createTransactedSession(testPeer, connection);
+            Queue queue = session.createQueue("myQueue");
+            expectReceiverWithMessages(testPeer, 2);
+            testPeer.remotelyReleaseDelivery(1);
+            MessageConsumer consumer = session.createConsumer(queue);
+
+            // The client has handled the release once it gets the reply to the attach.
+            testPeer.expectSenderAttach();
+            session.createProducer(queue);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDispositionThatIsReleasedAndSettled();
+            testPeer.expectDeclare(txnId);
+            testPeer.expectDisposition(false, acceptedIn(txnId));
+
+            BlockingQueue<Message> received = new LinkedBlockingQueue<>();
+            if (listener) {
+                consumer.setMessageListener(received::add);
+            }
+            Message message = listener ? received.poll(3, TimeUnit.SECONDS) : consumer.receive(3000);
+            assertNotNull(message);
+            assertEquals(1, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            testPeer.expectDischarge(txnId, true);
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    @Timeout(20)
+    public void testAcknowledgedMessageReleasedByPeerIsNotDeliveredAgain(boolean rollback) throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            Session session = createTransactedSession(testPeer, connection);
+            Queue queue = session.createQueue("myQueue");
+            expectReceiverWithMessages(testPeer, 2);
+            MessageConsumer consumer = session.createConsumer(queue);
+
+            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId1);
+            testPeer.expectDisposition(false, acceptedIn(txnId1));
+            testPeer.expectDisposition(false, acceptedIn(txnId1));
+            testPeer.remotelyReleaseDelivery(1);
+            assertNotNull(consumer.receive(3000));
+            assertNotNull(consumer.receive(3000));
+
+            // The client has handled the release once it gets the reply to the attach.
+            testPeer.expectSenderAttach();
+            session.createProducer(queue);
+
+            if (rollback) {
+                testPeer.expectDischarge(txnId1, true);
+                testPeer.expectDispositionThatIsReleasedAndSettled();
+                session.rollback();
+            } else {
+                Error error = new Error();
+                error.setCondition(TransactionError.TRANSACTION_ROLLBACK);
+                testPeer.expectDischarge(txnId1, false, new Rejected().setError(error));
+                testPeer.expectDispositionThatIsReleasedAndSettled();
+                assertThrows(TransactionRolledBackException.class, session::commit);
+            }
+
+            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
+            testPeer.expectDeclare(txnId2);
+            testPeer.expectDisposition(false, acceptedIn(txnId2));
+            Message message = consumer.receive(3000);
+            assertNotNull(message);
+            assertEquals(1, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+            testPeer.expectDischarge(txnId2, false);
+            testPeer.expectDisposition(true, acceptedIn(txnId2));
+            session.commit();
 
             testPeer.expectClose();
             connection.close();
