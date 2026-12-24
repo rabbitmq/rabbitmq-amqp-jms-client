@@ -143,13 +143,14 @@ public class JmsSession implements AutoCloseable, Session, QueueSession, TopicSe
         this.acknowledgementMode = acknowledgementMode;
 
         if (acknowledgementMode == SESSION_TRANSACTED) {
-            setTransactionContext(new JmsLocalTransactionContext(this));
+            setTransactionContext(createTransactionContext());
         } else {
             setTransactionContext(new JmsNoTxTransactionContext());
         }
 
         sessionInfo = new JmsSessionInfo(sessionId);
         sessionInfo.setAcknowledgementMode(acknowledgementMode);
+        sessionInfo.setXa(isXa());
         sessionInfo.setSendAcksAsync(connection.isForceAsyncAcks());
         sessionInfo.setMessageIDPolicy(connection.getMessageIDPolicy().copy());
         sessionInfo.setPrefetchPolicy(connection.getPrefetchPolicy().copy());
@@ -193,6 +194,23 @@ public class JmsSession implements AutoCloseable, Session, QueueSession, TopicSe
 
             throw e;
         }
+    }
+
+    /**
+     * Creates the transaction context of a transacted session. It is called by the
+     * constructor, so an override must not depend on the state of the subclass.
+     *
+     * @return the transaction context.
+     */
+    protected JmsTransactionContext createTransactionContext() {
+        return new JmsLocalTransactionContext(this);
+    }
+
+    /**
+     * @return whether the session takes part in XA transactions. It is called by the constructor.
+     */
+    protected boolean isXa() {
+        return false;
     }
 
     int acknowledgementMode() {
@@ -269,20 +287,7 @@ public class JmsSession implements AutoCloseable, Session, QueueSession, TopicSe
             throw new jakarta.jms.IllegalStateException("Not a transacted session");
         }
 
-        // Stop processing any new messages that arrive
-        try {
-            for (JmsMessageConsumer c : consumers.values()) {
-                c.suspendForRollback();
-            }
-        } finally {
-            transactionContext.rollback();
-        }
-
-        // Currently some consumers won't get suspended and some won't restart
-        // after a failed rollback.
-        for (JmsMessageConsumer c : consumers.values()) {
-            c.resumeAfterRollback();
-        }
+        transactionContext.rollback();
     }
 
     @Override
@@ -304,12 +309,21 @@ public class JmsSession implements AutoCloseable, Session, QueueSession, TopicSe
     protected void doClose() throws JMSException {
         boolean interrupted = Thread.interrupted();
         shutdown();
+        destroy();
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Requests that the Provider destroy the Session and it's child resources.
+     *
+     * @throws JMSException if an internal error occurs during the destroy operation.
+     */
+    protected void destroy() throws JMSException {
         try {
             connection.destroyResource(sessionInfo);
         } catch (JmsConnectionFailedException jmsex) {
-        }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
         }
     }
 
@@ -847,6 +861,12 @@ public class JmsSession implements AutoCloseable, Session, QueueSession, TopicSe
         consumers.remove(consumer.getConsumerId());
     }
 
+    protected void closeConsumers() throws JMSException {
+        for (JmsMessageConsumer consumer : new ArrayList<JmsMessageConsumer>(consumers.values())) {
+            consumer.close();
+        }
+    }
+
     protected JmsMessageConsumer lookup(JmsConsumerId consumerId) {
         return consumers.get(consumerId);
     }
@@ -963,7 +983,7 @@ public class JmsSession implements AutoCloseable, Session, QueueSession, TopicSe
             }
 
             boolean sync = connection.isForceSyncSend() ||
-                           (!connection.isForceAsyncSend() && deliveryMode == DeliveryMode.PERSISTENT && !getTransacted());
+                           (!connection.isForceAsyncSend() && deliveryMode == DeliveryMode.PERSISTENT && !transactionContext.isInTransaction());
 
             outbound.onSend(timeToLive);
 

@@ -2243,11 +2243,6 @@ public class SessionIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
 
             // Create a consumer, don't expect any flow as the connection is stopped
@@ -2262,8 +2257,12 @@ public class SessionIntegrationTest extends QpidJmsTestCase {
 
             testPeer.waitForAllHandlersToComplete(3000);
 
+            // The first acknowledgement declares the transaction.
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+
             for (int i = 1; i <= messageCount; i++) {
-                // Then expect an *settled* TransactionalState disposition for each message once received by the consumer
+                // Then expect a *settled* TransactionalState disposition for each message once received by the consumer
                 TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
                 stateMatcher.withTxnId(equalTo(txnId));
                 stateMatcher.withOutcome(new AcceptedMatcher());
@@ -2461,6 +2460,45 @@ public class SessionIntegrationTest extends QpidJmsTestCase {
 
             testPeer.expectClose();
             connection.close();
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testRecoverDoesNotRedeliverMessageReleasedByPeer() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            Session session = connection.createSession(false, Session.CLIENT_ACKNOWLEDGE);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
+                                                       2, false, false, notNullValue(UnsignedInteger.class), 1, false, true);
+            testPeer.remotelyReleaseDelivery(1);
+            MessageConsumer consumer = session.createConsumer(queue);
+            assertNotNull(consumer.receive(3000));
+            assertNotNull(consumer.receive(3000));
+
+            // The client has handled the release once it gets the reply to the attach.
+            testPeer.expectSenderAttach();
+            session.createProducer(queue);
+
+            testPeer.expectDispositionThatIsReleasedAndSettled();
+            session.recover();
+
+            Message message = consumer.receive(3000);
+            assertNotNull(message);
+            assertEquals(1, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+            testPeer.expectDisposition(true, new AcceptedMatcher());
+            message.acknowledge();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
         }
     }
 
