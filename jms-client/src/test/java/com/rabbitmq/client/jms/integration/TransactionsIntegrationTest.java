@@ -387,13 +387,12 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             Binary txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
             testPeer.expectDeclare(txnId);
 
-            // Then expect an *unsettled* TransactionalState disposition for each message once received by
-            // the consumer, because the message remains acquired by the consumer if the transaction rolls back.
+            // Then expect a *settled* TransactionalState disposition for each message once received by the consumer
             TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
             stateMatcher.withTxnId(equalTo(txnId));
             stateMatcher.withOutcome(new AcceptedMatcher());
             for (int i = 1; i <= consumeCount; i++) {
-                testPeer.expectDisposition(false, stateMatcher);
+                testPeer.expectDisposition(true, stateMatcher);
             }
 
             final CountDownLatch expected = new CountDownLatch(transferCount);
@@ -432,11 +431,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 // and reply with accepted and settled disposition to indicate the commit succeeded
                 testPeer.expectDischarge(txnId, false);
 
-                // Once committed, expect the consumed messages to be settled.
-                for (int i = 1; i <= consumeCount; i++) {
-                    testPeer.expectDisposition(true, stateMatcher);
-                }
-
                 // Now the deferred close should be performed.
                 testPeer.expectDetach(true, true, true);
 
@@ -445,11 +439,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
                 // and reply with accepted and settled disposition to indicate the commit succeeded
                 testPeer.expectDischarge(txnId, false);
-
-                // Once committed, expect the consumed messages to be settled.
-                for (int i = 1; i <= consumeCount; i++) {
-                    testPeer.expectDisposition(true, stateMatcher);
-                }
             }
 
             session.commit();
@@ -691,13 +680,12 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectDeclare(txnId);
 
             for (int i = 1; i <= consumeCount; i++) {
-                // Then expect an *unsettled* TransactionalState disposition for each message once received by
-                // the consumer, because the message remains acquired by the consumer if the transaction rolls back.
+                // Then expect a *settled* TransactionalState disposition for each message once received by the consumer
                 TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
                 stateMatcher.withTxnId(equalTo(txnId));
                 stateMatcher.withOutcome(new AcceptedMatcher());
 
-                testPeer.expectDisposition(false, stateMatcher);
+                testPeer.expectDisposition(true, stateMatcher);
             }
 
             MessageConsumer messageConsumer = session.createConsumer(queue);
@@ -723,12 +711,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 // and reply with accepted and settled disposition to indicate the rollback succeeded
                 testPeer.expectDischarge(txnId, true);
 
-                // The consumed messages are still acquired by the closing consumer,
-                // which gives them back.
-                for (int i = 1; i <= consumeCount; i++) {
-                    testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)));
-                }
-
                 // Now the deferred close should be performed.
                 testPeer.expectDetach(true, true, true);
 
@@ -748,112 +730,38 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
         }
     }
 
-    // AMQP 1.0 section 4.4.2: after a rollback "the deliveries will still be "live"
-    // and will remain acquired by the controller".
-    @Test
+    // The peer returns the settled messages to the queue, and the consumer keeps the prefetched ones.
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
     @Timeout(20)
-    public void testRollbackDeliversAcknowledgedMessagesAgain() throws Exception {
+    public void testRolledBackMessagesAreNotDeliveredFromMemory(boolean rollback) throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
-            final int messageCount = 2;
+            final int messageCount = 3;
             Connection connection = testFixture.establishConnecton(testPeer);
             connection.start();
 
-            testPeer.expectBegin();
-            testPeer.expectCoordinatorAttach();
+            Session session = createTransactedSession(testPeer, connection);
+            expectReceiverWithMessages(testPeer, messageCount);
+            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
 
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
-            Queue queue = session.createQueue("myQueue");
-
-            testPeer.expectReceiverAttach();
-            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
-                                                       messageCount, false, false, greaterThan(UnsignedInteger.ZERO), 1, false, true);
-
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId));
-            stateMatcher.withOutcome(new AcceptedMatcher());
-            for (int i = 1; i <= messageCount; i++) {
-                testPeer.expectDisposition(false, stateMatcher);
-            }
-
-            MessageConsumer messageConsumer = session.createConsumer(queue);
             for (int i = 0; i < messageCount; i++) {
-                Message message = messageConsumer.receive(3000);
+                Binary txnId = new Binary(new byte[]{ (byte) i });
+                testPeer.expectDeclare(txnId);
+                testPeer.expectDisposition(true, acceptedIn(txnId));
+
+                Message message = consumer.receive(3000);
                 assertNotNull(message);
                 assertEquals(i, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
                 assertFalse(message.getJMSRedelivered());
-            }
 
-            // Nothing is released: the messages remain acquired by the consumer.
-            testPeer.expectDischarge(txnId, true);
-
-            session.rollback();
-
-            // The messages are delivered again in the same order and acknowledged in the next transaction.
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId2);
-            TransactionalStateMatcher stateMatcher2 = new TransactionalStateMatcher();
-            stateMatcher2.withTxnId(equalTo(txnId2));
-            stateMatcher2.withOutcome(new AcceptedMatcher());
-            for (int i = 1; i <= messageCount; i++) {
-                testPeer.expectDisposition(false, stateMatcher2);
-            }
-            for (int i = 0; i < messageCount; i++) {
-                Message message = messageConsumer.receive(3000);
-                assertNotNull(message);
-                assertEquals(i, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
-                assertTrue(message.getJMSRedelivered());
-            }
-
-            testPeer.expectDischarge(txnId2, false);
-            for (int i = 1; i <= messageCount; i++) {
-                testPeer.expectDisposition(true, stateMatcher2);
-            }
-
-            session.commit();
-
-            testPeer.expectClose();
-            connection.close();
-
-            testPeer.waitForAllHandlersToComplete(1000);
-        }
-    }
-
-    @Test
-    @Timeout(20)
-    public void testRepeatedRollbacksKeepOrderOfPrefetchedMessages() throws Exception {
-        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
-            final int messageCount = 3;
-            Connection connection = testFixture.establishConnecton(testPeer);
-            connection.start();
-
-            Session session = createTransactedSession(testPeer, connection);
-            expectReceiverWithMessages(testPeer, messageCount);
-            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
-
-            for (int received = 1; received <= messageCount; received++) {
-                boolean rollback = received < messageCount;
-                Binary txnId = new Binary(new byte[]{ (byte) received });
-                testPeer.expectDeclare(txnId);
-                for (int i = 0; i < received; i++) {
-                    testPeer.expectDisposition(false, acceptedIn(txnId));
-                }
-                for (int i = 0; i < received; i++) {
-                    Message message = consumer.receive(3000);
-                    assertNotNull(message);
-                    assertEquals(i, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
-                    assertEquals(i < received - 1, message.getJMSRedelivered());
-                }
-
-                testPeer.expectDischarge(txnId, rollback);
                 if (rollback) {
+                    testPeer.expectDischarge(txnId, true);
                     session.rollback();
                 } else {
-                    for (int i = 0; i < received; i++) {
-                        testPeer.expectDisposition(true, acceptedIn(txnId));
-                    }
-                    session.commit();
+                    Error error = new Error();
+                    error.setCondition(TransactionError.TRANSACTION_ROLLBACK);
+                    testPeer.expectDischarge(txnId, false, new Rejected().setError(error));
+                    assertThrows(TransactionRolledBackException.class, session::commit);
                 }
             }
 
@@ -864,41 +772,9 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
         }
     }
 
-    // A message that a rollback delivered again was delivered before, even if the
-    // application did not receive it again.
     @Test
     @Timeout(20)
-    public void testCloseAfterRollbackGivesBackRecoveredMessageAsFailed() throws Exception {
-        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
-            Connection connection = testFixture.establishConnecton(testPeer);
-            connection.start();
-
-            Session session = createTransactedSession(testPeer, connection);
-            expectReceiverWithMessages(testPeer, 2);
-            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
-
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-            testPeer.expectDisposition(false, acceptedIn(txnId));
-            assertNotNull(consumer.receive(3000));
-            testPeer.expectDischarge(txnId, true);
-            session.rollback();
-
-            testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)));
-            testPeer.expectDetach(true, true, true);
-            testPeer.expectDispositionThatIsReleasedAndSettled();
-            consumer.close();
-
-            testPeer.expectClose();
-            connection.close();
-
-            testPeer.waitForAllHandlersToComplete(1000);
-        }
-    }
-
-    @Test
-    @Timeout(20)
-    public void testRollbackInListenerKeepsOrderOfPrefetchedMessages() throws Exception {
+    public void testRollbackInListenerKeepsPrefetchedMessages() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
             final int messageCount = 3;
             Connection connection = testFixture.establishConnecton(testPeer);
@@ -907,29 +783,18 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             expectReceiverWithMessages(testPeer, messageCount);
             MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
 
-            // Each message is rolled back once and then committed.
             for (int i = 0; i < messageCount; i++) {
-                Binary txnId1 = new Binary(new byte[]{ (byte) 1, (byte) i });
-                testPeer.expectDeclare(txnId1);
-                testPeer.expectDisposition(false, acceptedIn(txnId1));
-                testPeer.expectDischarge(txnId1, true);
-                Binary txnId2 = new Binary(new byte[]{ (byte) 2, (byte) i });
-                testPeer.expectDeclare(txnId2);
-                testPeer.expectDisposition(false, acceptedIn(txnId2));
-                testPeer.expectDischarge(txnId2, false);
-                testPeer.expectDisposition(true, acceptedIn(txnId2));
+                Binary txnId = new Binary(new byte[]{ (byte) i });
+                testPeer.expectDeclare(txnId);
+                testPeer.expectDisposition(true, acceptedIn(txnId));
+                testPeer.expectDischarge(txnId, true);
             }
 
             BlockingQueue<Integer> received = new LinkedBlockingQueue<>();
             consumer.setMessageListener(message -> {
                 try {
-                    boolean redelivered = message.getJMSRedelivered();
                     received.add(message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
-                    if (redelivered) {
-                        session.commit();
-                    } else {
-                        session.rollback();
-                    }
+                    session.rollback();
                 } catch (JMSException e) {
                     received.add(-1);
                 }
@@ -938,9 +803,9 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             for (int i = 0; i < messageCount; i++) {
                 assertEquals(i, received.poll(3, TimeUnit.SECONDS));
-                assertEquals(i, received.poll(3, TimeUnit.SECONDS));
             }
             testPeer.waitForAllHandlersToComplete(3000);
+            assertTrue(received.isEmpty());
 
             testPeer.expectClose();
             connection.close();
@@ -972,7 +837,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDispositionThatIsReleasedAndSettled();
             testPeer.expectDeclare(txnId);
-            testPeer.expectDisposition(false, acceptedIn(txnId));
+            testPeer.expectDisposition(true, acceptedIn(txnId));
 
             BlockingQueue<Message> received = new LinkedBlockingQueue<>();
             if (listener) {
@@ -984,134 +849,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.waitForAllHandlersToComplete(1000);
 
             testPeer.expectDischarge(txnId, true);
-            testPeer.expectClose();
-            connection.close();
-
-            testPeer.waitForAllHandlersToComplete(1000);
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = { true, false })
-    @Timeout(20)
-    public void testAcknowledgedMessageReleasedByPeerIsNotDeliveredAgain(boolean rollback) throws Exception {
-        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
-            Connection connection = testFixture.establishConnecton(testPeer);
-            connection.start();
-
-            Session session = createTransactedSession(testPeer, connection);
-            Queue queue = session.createQueue("myQueue");
-            expectReceiverWithMessages(testPeer, 2);
-            MessageConsumer consumer = session.createConsumer(queue);
-
-            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId1);
-            testPeer.expectDisposition(false, acceptedIn(txnId1));
-            testPeer.expectDisposition(false, acceptedIn(txnId1));
-            testPeer.remotelyReleaseDelivery(1);
-            assertNotNull(consumer.receive(3000));
-            assertNotNull(consumer.receive(3000));
-
-            // The client has handled the release once it gets the reply to the attach.
-            testPeer.expectSenderAttach();
-            session.createProducer(queue);
-
-            if (rollback) {
-                testPeer.expectDischarge(txnId1, true);
-                testPeer.expectDispositionThatIsReleasedAndSettled();
-                session.rollback();
-            } else {
-                Error error = new Error();
-                error.setCondition(TransactionError.TRANSACTION_ROLLBACK);
-                testPeer.expectDischarge(txnId1, false, new Rejected().setError(error));
-                testPeer.expectDispositionThatIsReleasedAndSettled();
-                assertThrows(TransactionRolledBackException.class, session::commit);
-            }
-
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId2);
-            testPeer.expectDisposition(false, acceptedIn(txnId2));
-            Message message = consumer.receive(3000);
-            assertNotNull(message);
-            assertEquals(1, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
-            testPeer.expectDischarge(txnId2, false);
-            testPeer.expectDisposition(true, acceptedIn(txnId2));
-            session.commit();
-
-            testPeer.expectClose();
-            connection.close();
-
-            testPeer.waitForAllHandlersToComplete(1000);
-        }
-    }
-
-    // A commit that the remote peer rolled back leaves the deliveries acquired, as a rollback does.
-    @Test
-    @Timeout(20)
-    public void testFailedCommitDeliversAcknowledgedMessagesAgain() throws Exception {
-        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
-            final int messageCount = 2;
-            Connection connection = testFixture.establishConnecton(testPeer);
-            connection.start();
-
-            testPeer.expectBegin();
-            testPeer.expectCoordinatorAttach();
-
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
-            Queue queue = session.createQueue("myQueue");
-
-            testPeer.expectReceiverAttach();
-            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
-                                                       messageCount, false, false, greaterThan(UnsignedInteger.ZERO), 1, false, true);
-
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId));
-            stateMatcher.withOutcome(new AcceptedMatcher());
-            for (int i = 1; i <= messageCount; i++) {
-                testPeer.expectDisposition(false, stateMatcher);
-            }
-
-            MessageConsumer messageConsumer = session.createConsumer(queue);
-            for (int i = 0; i < messageCount; i++) {
-                Message message = messageConsumer.receive(3000);
-                assertNotNull(message);
-                assertEquals(i, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
-            }
-
-            Error rejectError = new Error();
-            rejectError.setCondition(TransactionError.TRANSACTION_ROLLBACK);
-            testPeer.expectDischarge(txnId, false, new Rejected().setError(rejectError));
-
-            try {
-                session.commit();
-                fail("Commit operation should have failed.");
-            } catch (TransactionRolledBackException jmsTxRb) {
-            }
-
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId2);
-            TransactionalStateMatcher stateMatcher2 = new TransactionalStateMatcher();
-            stateMatcher2.withTxnId(equalTo(txnId2));
-            stateMatcher2.withOutcome(new AcceptedMatcher());
-            for (int i = 1; i <= messageCount; i++) {
-                testPeer.expectDisposition(false, stateMatcher2);
-            }
-            for (int i = 0; i < messageCount; i++) {
-                Message message = messageConsumer.receive(3000);
-                assertNotNull(message);
-                assertEquals(i, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
-                assertTrue(message.getJMSRedelivered());
-            }
-
-            testPeer.expectDischarge(txnId2, false);
-            for (int i = 1; i <= messageCount; i++) {
-                testPeer.expectDisposition(true, stateMatcher2);
-            }
-
-            session.commit();
-
             testPeer.expectClose();
             connection.close();
 
@@ -1272,7 +1009,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
     @Test
     @Timeout(20)
-    public void testAcknowledgementsAfterCoordinatorRemotelyClosedAreDeliveredAgain() throws Exception {
+    public void testAcknowledgementsAfterCoordinatorRemotelyClosedAreGivenBack() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
             Connection connection = testFixture.establishConnecton(testPeer);
             connection.start();
@@ -1292,7 +1029,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
             stateMatcher.withTxnId(equalTo(txnId));
             stateMatcher.withOutcome(new AcceptedMatcher());
-            testPeer.expectDisposition(false, stateMatcher);
+            testPeer.expectDisposition(true, stateMatcher);
             testPeer.remotelyCloseLastCoordinatorLink();
 
             MessageConsumer consumer = session.createConsumer(queue);
@@ -1305,31 +1042,14 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             assertNotNull(message);
             assertEquals(1, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
 
+            // The peer has not seen the second acknowledgement, so the client gives that message back.
+            testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)), 2, 2);
             testPeer.expectCoordinatorAttach();
             try {
                 session.commit();
                 fail("Transaction should have rolled back");
             } catch (TransactionRolledBackException ex) {
             }
-
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId2);
-            TransactionalStateMatcher stateMatcher2 = new TransactionalStateMatcher();
-            stateMatcher2.withTxnId(equalTo(txnId2));
-            stateMatcher2.withOutcome(new AcceptedMatcher());
-            testPeer.expectDisposition(false, stateMatcher2);
-            testPeer.expectDisposition(false, stateMatcher2);
-            for (int i = 0; i < 2; i++) {
-                message = consumer.receive(3000);
-                assertNotNull(message);
-                assertEquals(i, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
-                assertTrue(message.getJMSRedelivered());
-            }
-
-            testPeer.expectDischarge(txnId2, false);
-            testPeer.expectDisposition(true, stateMatcher2);
-            testPeer.expectDisposition(true, stateMatcher2);
-            session.commit();
 
             testPeer.expectClose();
             connection.close();
@@ -1546,6 +1266,9 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             Message received = consumer.receive();
             assertNotNull(received);
 
+            // The commit fails, so the message goes back to the peer.
+            testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)));
+
             // Expect that a new link will be created in order to start the next TX.
             testPeer.expectCoordinatorAttach();
 
@@ -1681,24 +1404,20 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             assertNotNull(message);
             assertFalse(message.getJMSRedelivered());
 
+            // The peer has not seen the acknowledgement, so the client gives the message back.
+            testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)));
             try {
                 session.commit();
                 fail("Commit operation should have failed.");
             } catch (TransactionRolledBackException jmsTxRb) {
             }
 
-            // The acknowledged message is delivered again, and the next transaction is declared.
+            // The next transaction is declared.
             Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDeclare(txnId);
-            testPeer.expectDisposition(false, acceptedIn(txnId));
-
-            message = consumer.receive(3000);
-            assertNotNull(message);
-            assertTrue(message.getJMSRedelivered());
-
+            expectTransactionalTransfer(testPeer, txnId);
+            producer.send(session.createMessage());
             testPeer.expectDischarge(txnId, false);
-            testPeer.expectDisposition(true, acceptedIn(txnId));
-
             session.commit();
 
             testPeer.expectClose();
@@ -1903,7 +1622,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
             stateMatcher.withTxnId(equalTo(txnId2));
             stateMatcher.withOutcome(new AcceptedMatcher());
-            testPeer.expectDisposition(false, stateMatcher);
+            testPeer.expectDisposition(true, stateMatcher);
 
             try {
                 session.commit();
@@ -1916,7 +1635,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.waitForAllHandlersToComplete(3000);
 
             testPeer.expectDischarge(txnId2, false);
-            testPeer.expectDisposition(true, stateMatcher);
             session.commit();
 
             testPeer.expectClose();
@@ -2022,7 +1740,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDeclare(txnId1);
-            testPeer.expectDisposition(false, acceptedIn(txnId1));
+            testPeer.expectDisposition(true, acceptedIn(txnId1));
             assertNotNull(consumer.receive(3000));
 
             // The outcome of the send arrives after the call to commit.
@@ -2033,14 +1751,8 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
             testPeer.expectDeclare(txnId2);
-            testPeer.expectDisposition(false, acceptedIn(txnId2));
-            Message redelivered = consumer.receive(3000);
-            assertNotNull(redelivered);
-            assertTrue(redelivered.getJMSRedelivered());
-
             expectTransactionalTransfer(testPeer, txnId2, new Accepted(), 200);
             testPeer.expectDischarge(txnId2, false);
-            testPeer.expectDisposition(true, acceptedIn(txnId2));
             producer.send(session.createMessage());
             session.commit();
 
@@ -2252,12 +1964,12 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectDeclare(txnId);
 
             for (int i = 1; i <= messageCount; i++) {
-                // Then expect an *unsettled* TransactionalState disposition for each message once received by the consumer
+                // Then expect a *settled* TransactionalState disposition for each message once received by the consumer
                 TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
                 stateMatcher.withTxnId(equalTo(txnId));
                 stateMatcher.withOutcome(new AcceptedMatcher());
 
-                testPeer.expectDisposition(false, stateMatcher);
+                testPeer.expectDisposition(true, stateMatcher);
             }
 
             MessageConsumer consumer = session.createConsumer(queue);
@@ -2318,12 +2030,12 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 txnIdDeque.addLast(txnId);
                 testPeer.expectDeclare(txnId);
 
-                // Then expect an *unsettled* TransactionalState disposition for each message once received by the consumer
+                // Then expect a *settled* TransactionalState disposition for each message once received by the consumer
                 TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
                 stateMatcher.withTxnId(equalTo(txnId));
                 stateMatcher.withOutcome(new AcceptedMatcher());
 
-                testPeer.expectDisposition(false, stateMatcher);
+                testPeer.expectDisposition(true, stateMatcher);
 
                 Message message = consumer.receive(500);
                 assertNotNull(message);
@@ -2332,9 +2044,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
                 // and reply with accepted and settled disposition to indicate the commit succeeded
                 testPeer.expectDischarge(txnId, false);
-
-                // Once committed, expect the message to be settled.
-                testPeer.expectDisposition(true, stateMatcher);
 
                 session.commit();
             }
@@ -2432,11 +2141,10 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectReceiverAttach();
             testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
             testPeer.expectDeclare(txnId);
-            testPeer.expectDisposition(false, dispositionStateMatcher);
+            testPeer.expectDisposition(true, dispositionStateMatcher);
             testPeer.expectSenderAttach();
             testPeer.expectTransfer(messageMatcher, transferStateMatcher, transferTxnOutcome, true);
             testPeer.expectDischarge(txnId, false);
-            testPeer.expectDisposition(true, dispositionStateMatcher);
 
             // Test that consumer onMessage delivery and a send within the listener are
             // both included into the same transaction prior to the commit in the listener.
@@ -2520,12 +2228,11 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDeclare(txnId);
-            testPeer.expectDisposition(false, acceptedIn(txnId));
+            testPeer.expectDisposition(true, acceptedIn(txnId));
 
             assertNotNull(consumer.receive(3000));
 
             testPeer.expectDischarge(txnId, false);
-            testPeer.expectDisposition(true, acceptedIn(txnId));
 
             session.commit();
 
@@ -2557,11 +2264,10 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             // The disposition goes out before the sender attach that follows the receive.
             Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDeclare(txnId, 500);
-            testPeer.expectDisposition(false, acceptedIn(txnId));
+            testPeer.expectDisposition(true, acceptedIn(txnId));
             testPeer.expectSenderAttach();
             expectTransactionalTransfer(testPeer, txnId);
             testPeer.expectDischarge(txnId, false);
-            testPeer.expectDisposition(true, acceptedIn(txnId));
 
             assertNotNull(consumer.receive(3000));
             MessageProducer producer = session.createProducer(queue);
@@ -2597,7 +2303,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDeclare(txnId, 1000);
             testPeer.expectLinkFlow(true, true, equalTo(UnsignedInteger.valueOf(prefetch - 1)));
-            testPeer.expectDisposition(false, acceptedIn(txnId));
+            testPeer.expectDisposition(true, acceptedIn(txnId));
 
             // The acknowledgement in receive() waits for the declare reply, while the
             // consumer is closed from another thread.
@@ -2619,7 +2325,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.waitForAllHandlersToComplete(1000);
 
             testPeer.expectDischarge(txnId, false);
-            testPeer.expectDisposition(true, acceptedIn(txnId));
             testPeer.expectDetach(true, true, true);
 
             session.commit();

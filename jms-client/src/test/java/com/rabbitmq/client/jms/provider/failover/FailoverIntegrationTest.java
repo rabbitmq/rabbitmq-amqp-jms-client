@@ -72,6 +72,7 @@ import com.rabbitmq.client.jms.test.testpeer.describedtypes.Released;
 import com.rabbitmq.client.jms.test.testpeer.describedtypes.TransactionalState;
 import com.rabbitmq.client.jms.test.testpeer.describedtypes.sections.AmqpValueDescribedType;
 import com.rabbitmq.client.jms.test.testpeer.matchers.AcceptedMatcher;
+import com.rabbitmq.client.jms.test.testpeer.matchers.ModifiedMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.SourceMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.TargetMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.TransactionalStateMatcher;
@@ -3951,6 +3952,8 @@ public class FailoverIntegrationTest extends QpidJmsTestCase {
             // won't be an active transaction coordinator until we start a new TXN.
             finalPeer.expectReceiverAttach();
             finalPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, amqpValueNullContent);
+            // The peer has not seen the acknowledgement, so the client gives the message back.
+            finalPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)));
             finalPeer.expectCoordinatorAttach();
             finalPeer.expectClose();
 
@@ -4051,7 +4054,7 @@ public class FailoverIntegrationTest extends QpidJmsTestCase {
             originalPeer.expectReceiverAttach();
             originalPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
             originalPeer.expectDeclare(txnId1);
-            originalPeer.expectDisposition(false, dispositionStateMatcher);
+            originalPeer.expectDisposition(true, dispositionStateMatcher);
             originalPeer.expectSenderAttach();
             originalPeer.expectTransfer(messageMatcher, transfer1StateMatcher, false, false, null, false);
             originalPeer.dropAfterLastHandler();
@@ -4164,8 +4167,7 @@ public class FailoverIntegrationTest extends QpidJmsTestCase {
 
             // --- Post Failover Expectations of sender --- //
             // The replayed send and the acknowledgement are filtered as the transaction
-            // is in doubt, and the commit rolls it back and starts a new one, in which
-            // the message is delivered again.
+            // is in doubt, and the commit rolls it back and starts a new one.
             finalPeer.expectSaslAnonymous();
             finalPeer.expectOpen();
             finalPeer.expectBegin();
@@ -4173,15 +4175,12 @@ public class FailoverIntegrationTest extends QpidJmsTestCase {
             finalPeer.expectSenderAttach();
             finalPeer.expectReceiverAttach();
             finalPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, amqpValueNullContent);
+            // The peer has not seen the acknowledgement, so the client gives the message back.
+            finalPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)));
             finalPeer.expectCoordinatorAttach();
-            TransactionalStateMatcher acceptedInTxn2 = new TransactionalStateMatcher();
-            acceptedInTxn2.withTxnId(equalTo(txnId2));
-            acceptedInTxn2.withOutcome(new AcceptedMatcher());
             finalPeer.expectDeclare(txnId2);
-            finalPeer.expectDisposition(false, acceptedInTxn2);
             finalPeer.expectTransfer(messageMatcher, transfer2StateMatcher, transfer2TxnOutcome, true);
             finalPeer.expectDischarge(txnId2, false);
-            finalPeer.expectDisposition(true, acceptedInTxn2);
             finalPeer.expectClose();
 
             final JmsConnection connection = establishAnonymousConnecton(originalPeer, finalPeer);
@@ -4228,10 +4227,6 @@ public class FailoverIntegrationTest extends QpidJmsTestCase {
                 fail("Transaction should have been rolled back");
             } catch (TransactionRolledBackException txrbex) {
             }
-
-            Message redelivered = consumer.receive(3000);
-            assertNotNull(redelivered);
-            assertTrue(redelivered.getJMSRedelivered());
 
             producer.send(message);
             session.commit();
@@ -4329,9 +4324,8 @@ public class FailoverIntegrationTest extends QpidJmsTestCase {
             finalPeer.expectTransfer(messageMatcher, transferStateMatcher, transferTxnOutcome, true);
             finalPeer.expectReceiverAttach();
             finalPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, amqpValueNullContent);
-            finalPeer.expectDisposition(false, txnDispositionStateMatcher);
-            finalPeer.expectDischarge(txnId2, false);
             finalPeer.expectDisposition(true, txnDispositionStateMatcher);
+            finalPeer.expectDischarge(txnId2, false);
             finalPeer.expectClose();
 
             final JmsConnection connection = establishAnonymousConnecton(originalPeer, finalPeer);

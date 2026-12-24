@@ -460,7 +460,7 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
 
             TransactionalStateMatcher accepted = new TransactionalStateMatcher()
                 .withTxnId(equalTo(TXN_ID_1)).withOutcome(new AcceptedMatcher());
-            testPeer.expectDisposition(false, accepted);
+            testPeer.expectDisposition(true, accepted);
             assertNotNull(consumer.receiveNoWait());
 
             testPeer.expectClose();
@@ -637,7 +637,7 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 2);
             TransactionalStateMatcher acceptedInBranch = new TransactionalStateMatcher()
                 .withTxnId(equalTo(TXN_ID_1)).withOutcome(new AcceptedMatcher());
-            testPeer.expectDisposition(false, acceptedInBranch);
+            testPeer.expectDisposition(true, acceptedInBranch);
             MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
             assertNotNull(consumer.receive(3000));
             testPeer.waitForAllHandlersToComplete(1000);
@@ -649,7 +649,6 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
 
             resource.end(xid, XAResource.TMSUCCESS);
             expectXaControl(testPeer, XA_PREPARE, TXN_ID_1, new Accepted());
-            testPeer.expectDisposition(true, acceptedInBranch);
             testPeer.expectDetach(true, true, true);
             testPeer.expectEnd();
             assertEquals(XAResource.XA_OK, resource.prepare(xid));
@@ -787,14 +786,13 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
             resource.start(detached, XAResource.TMNOFLAGS);
             testPeer.expectReceiverAttach();
             testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
-            testPeer.expectDisposition(false, new TransactionalStateMatcher().withTxnId(equalTo(txnId3)));
+            testPeer.expectDisposition(true, new TransactionalStateMatcher().withTxnId(equalTo(txnId3)));
             testPeer.remotelyCloseLastCoordinatorLink();
             connection.start();
             MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
             assertNotNull(consumer.receive(3000));
             testPeer.waitForAllHandlersToComplete(2000);
             resource.end(detached, XAResource.TMSUCCESS);
-            testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)));
             assertXaError(XAException.XA_RBROLLBACK, () -> resource.prepare(detached));
 
             assertXaError(XAException.XAER_INVAL, () -> resource.recover(XAResource.TMSUCCESS));
@@ -825,7 +823,7 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
 
             testPeer.expectReceiverAttach();
             testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 2);
-            testPeer.expectDisposition(false, new TransactionalStateMatcher().withTxnId(equalTo(TXN_ID_1)));
+            testPeer.expectDisposition(true, new TransactionalStateMatcher().withTxnId(equalTo(TXN_ID_1)));
             testPeer.remotelyCloseLastCoordinatorLink();
             MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
             assertNotNull(consumer.receive(3000));
@@ -833,9 +831,8 @@ public class XaTransactionsIntegrationTest extends QpidJmsTestCase {
 
             assertNotNull(consumer.receive(3000));
 
-            ModifiedMatcher failed = new ModifiedMatcher().withDeliveryFailed(equalTo(true));
-            testPeer.expectDisposition(true, failed);
-            testPeer.expectDisposition(true, failed);
+            // The peer has only seen the first acknowledgement.
+            testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)), 2, 2);
             resource.end(xid, XAResource.TMSUCCESS);
             assertXaError(XAException.XA_RBROLLBACK, () -> resource.prepare(xid));
             testPeer.waitForAllHandlersToComplete(1000);

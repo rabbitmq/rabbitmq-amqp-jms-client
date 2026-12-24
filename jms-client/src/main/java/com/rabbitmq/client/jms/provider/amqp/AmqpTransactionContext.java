@@ -197,7 +197,7 @@ public class AmqpTransactionContext implements AmqpResourceParent {
                 postCommit();
                 request.onSuccess();
             } else {
-                postFailedCommit(true);
+                postRollback();
                 request.onFailure(new ProviderTransactionRolledBackException(
                     "Transaction could not be declared: " + failure.getMessage(), failure));
             }
@@ -391,7 +391,6 @@ public class AmqpTransactionContext implements AmqpResourceParent {
             rolledBackBranches.putAll(xaBranches);
             xaBranches.clear();
             for (AmqpConsumer consumer : txConsumers.values()) {
-                consumer.giveBackTransactedDeliveries();
                 consumer.postLostBranch();
             }
             txConsumers.clear();
@@ -644,8 +643,6 @@ public class AmqpTransactionContext implements AmqpResourceParent {
 
         private void endBranch() {
             xaBranches.remove(key);
-            // Another session can complete a prepared branch, and the broker returns the
-            // messages of a branch that rolled back to the queue, so the deliveries are settled.
             postCommit();
         }
     }
@@ -751,15 +748,6 @@ public class AmqpTransactionContext implements AmqpResourceParent {
         for (AmqpConsumer consumer : txConsumers.values()) {
             consumer.postLostBranch();
         }
-    }
-
-    private void postFailedCommit(boolean rolledBack) {
-        for (AmqpConsumer consumer : txConsumers.values()) {
-            consumer.postFailedCommit(rolledBack);
-        }
-
-        txConsumers.clear();
-        txProducers.clear();
     }
 
     //----- Resource Parent implementation -----------------------------------//
@@ -924,12 +912,10 @@ public class AmqpTransactionContext implements AmqpResourceParent {
         }
 
         private void cleanup(ProviderException failure) {
-            if (!commit) {
-                postRollback();
-            } else if (failure == null) {
+            if (commit && failure == null) {
                 postCommit();
             } else {
-                postFailedCommit(failure instanceof ProviderTransactionRolledBackException);
+                postRollback();
             }
         }
     }

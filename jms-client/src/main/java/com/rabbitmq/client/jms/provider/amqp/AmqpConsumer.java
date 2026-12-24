@@ -66,10 +66,8 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
     protected int deliveredCount;
     protected int dispatchedCount;
     protected boolean deferredClose;
-    // Deliveries acknowledged in the current transaction. They stay unsettled
-    // until the transaction commits, because they remain acquired by us if it
-    // rolls back.
-    private final List<Delivery> transactedDeliveries = new ArrayList<>();
+    // Deliveries acknowledged in a local transaction that the remote peer does not know.
+    private final List<Delivery> unsentAcknowledgements = new ArrayList<>();
     // Deliveries acknowledged in an XA branch that a reconnect has lost.
     private final List<Delivery> lostBranchDeliveries = new ArrayList<>();
 
@@ -353,7 +351,6 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
 
     private void handleAccepted(JmsInboundMessageDispatch envelope, Delivery delivery) {
         LOG.debug("Accepted Ack of message: {}", envelope);
-        boolean transacted = false;
         if (!delivery.remotelySettled()) {
             if (session.isTransacted() && !getResourceInfo().isBrowser()) {
                 final AmqpTransactionContext context = session.getTransactionContext();
@@ -365,27 +362,24 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
                 }
 
                 if (context.isDeclareFailed() || session.isTransactionInDoubt()) {
-                    // The remote peer has not seen the acknowledgement, so a rollback delivers the message again.
-                    transacted = true;
+                    unsentAcknowledgements.add(delivery);
+                    context.registerTxConsumer(this);
                 } else if (context.getAmqpTransactionId() != null) {
-                    delivery.disposition(context.getTxnAcceptState());
-                    transacted = true;
+                    acceptInTransaction(context, delivery);
+                    context.registerTxConsumer(this);
                 } else if (context.isDeclareNeeded()) {
                     context.afterDeclare(NoOpAsyncResult.INSTANCE, () -> {
-                        if (!context.isDeclareFailed()) {
-                            delivery.disposition(context.getTxnAcceptState());
+                        if (context.isDeclareFailed()) {
+                            unsentAcknowledgements.add(delivery);
+                        } else {
+                            acceptInTransaction(context, delivery);
                         }
                     });
-                    transacted = true;
+                    context.registerTxConsumer(this);
                 } else if (session.getResourceInfo().isXa()) {
                     // An XA session is not in a transaction outside of a branch.
                     delivery.disposition(Accepted.getInstance());
                     delivery.settle();
-                }
-
-                if (transacted) {
-                    transactedDeliveries.add(delivery);
-                    context.registerTxConsumer(this);
                 }
             } else {
                 delivery.disposition(Accepted.getInstance());
@@ -400,11 +394,20 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
         }
         dispatchedCount--;
 
-        if (transacted) {
-            // The delivery stays unsettled, so this keeps it from
-            // being released as a prefetched message.
+        if (!delivery.isSettled()) {
+            // This keeps the delivery from being released as a prefetched message.
             envelope.setDelivered(true);
         }
+    }
+
+    /**
+     * Settles the delivery, so that the remote peer applies the default outcome of the
+     * link if the transaction rolls back. That outcome is modified with delivery-failed,
+     * which makes the queue count the failed delivery.
+     */
+    private void acceptInTransaction(AmqpTransactionContext context, Delivery delivery) {
+        delivery.disposition(context.getTxnAcceptState());
+        delivery.settle();
     }
 
     private void handleDisposition(JmsInboundMessageDispatch envelope, Delivery delivery, DeliveryState outcome) {
@@ -713,16 +716,19 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
     }
 
     public void postCommit() {
-        // The outcome of the acknowledgements has been applied.
-        for (Delivery delivery : transactedDeliveries) {
-            delivery.settle();
-        }
-        transactedDeliveries.clear();
         tryCompleteDeferredClose();
     }
 
+    /**
+     * The remote peer returns the messages acknowledged in the transaction to the queue,
+     * so only those whose acknowledgement it has not seen are left to give back.
+     */
     public void postRollback() {
-        redeliverTransactedDeliveries();
+        for (Delivery delivery : unsentAcknowledgements) {
+            delivery.disposition(MODIFIED_FAILED);
+            delivery.settle();
+        }
+        unsentAcknowledgements.clear();
         tryCompleteDeferredClose();
     }
 
@@ -736,73 +742,6 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
         }
         lostBranchDeliveries.clear();
         tryCompleteDeferredClose();
-    }
-
-    /**
-     * After a commit that the remote peer rolled back, the messages acknowledged in the
-     * transaction are still acquired by us, so we deliver them again. If the outcome is
-     * not known, we give them back.
-     */
-    public void postFailedCommit(boolean rolledBack) {
-        if (rolledBack) {
-            redeliverTransactedDeliveries();
-            tryCompleteDeferredClose();
-        } else {
-            giveBackTransactedDeliveries();
-        }
-    }
-
-    /**
-     * Gives the messages acknowledged in the transaction back to the remote peer, which
-     * ignores this for deliveries that it has settled.
-     */
-    public void giveBackTransactedDeliveries() {
-        for (Delivery delivery : transactedDeliveries) {
-            delivery.disposition(MODIFIED_FAILED);
-            delivery.settle();
-        }
-        transactedDeliveries.clear();
-        tryCompleteDeferredClose();
-    }
-
-    /**
-     * After a rollback, the messages acknowledged in the transaction are still
-     * acquired by us, so we deliver them again ahead of the prefetched messages,
-     * as a session recover does. A consumer that is closing gives them back to the
-     * remote peer instead.
-     */
-    private void redeliverTransactedDeliveries() {
-        if (deferredClose) {
-            for (Delivery delivery : transactedDeliveries) {
-                delivery.disposition(MODIFIED_FAILED);
-                delivery.settle();
-            }
-        } else {
-            ListIterator<Delivery> reverseIterator =
-                transactedDeliveries.listIterator(transactedDeliveries.size());
-            while (reverseIterator.hasPrevious()) {
-                Delivery delivery = reverseIterator.previous();
-                if (delivery.getContext() instanceof JmsInboundMessageDispatch) {
-                    JmsInboundMessageDispatch envelope = (JmsInboundMessageDispatch) delivery.getContext();
-                    if (envelope.isReleased()) {
-                        delivery.disposition(Released.getInstance());
-                        delivery.settle();
-                        continue;
-                    }
-                    envelope.getMessage().getFacade().setRedeliveryCount(
-                        envelope.getMessage().getFacade().getRedeliveryCount() + 1);
-                    envelope.setEnqueueFirst(true);
-                    envelope.setDelivered(false);
-                    envelope.setRecovered(true);
-                    try {
-                        deliver(envelope);
-                    } catch (Exception e) {
-                        LOG.warn("{} Failed to deliver message again after rollback: {}", this, e.getMessage());
-                    }
-                }
-            }
-        }
-        transactedDeliveries.clear();
     }
 
     @Override

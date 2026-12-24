@@ -2262,13 +2262,13 @@ public class SessionIntegrationTest extends QpidJmsTestCase {
             testPeer.expectDeclare(txnId);
 
             for (int i = 1; i <= messageCount; i++) {
-                // Then expect an *unsettled* TransactionalState disposition for each message once received by the consumer
+                // Then expect a *settled* TransactionalState disposition for each message once received by the consumer
                 TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
                 stateMatcher.withTxnId(equalTo(txnId));
                 stateMatcher.withOutcome(new AcceptedMatcher());
 
                 //TODO: could also match on delivery ID's
-                testPeer.expectDisposition(false, stateMatcher);
+                testPeer.expectDisposition(true, stateMatcher);
             }
 
             final CountDownLatch done = new CountDownLatch(messageCount);

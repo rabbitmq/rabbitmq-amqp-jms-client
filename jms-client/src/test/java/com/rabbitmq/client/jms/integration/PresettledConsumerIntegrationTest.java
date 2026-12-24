@@ -283,14 +283,14 @@ public class PresettledConsumerIntegrationTest extends QpidJmsTestCase {
                 if (!transacted) {
                     testPeer.expectDispositionThatIsAcceptedAndSettled();
                 } else {
-                    // Then expect an *unsettled* TransactionalState disposition for each message
+                    // Then expect a *settled* TransactionalState disposition for each message
                     // once received by the consumer
                     testPeer.expectDeclare(txnId);
                     TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
                     stateMatcher.withTxnId(equalTo(txnId));
                     stateMatcher.withOutcome(new AcceptedMatcher());
 
-                    testPeer.expectDisposition(false, stateMatcher);
+                    testPeer.expectDisposition(true, stateMatcher);
                 }
             }
 
