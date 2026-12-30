@@ -21,6 +21,7 @@ import static com.rabbitmq.client.jms.provider.amqp.AmqpSupport.MODIFIED_FAILED_
 import static com.rabbitmq.client.jms.provider.amqp.AmqpSupport.REJECTED;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.ListIterator;
 import java.util.concurrent.ScheduledFuture;
 
@@ -32,6 +33,7 @@ import com.rabbitmq.client.jms.message.JmsMessage;
 import com.rabbitmq.client.jms.meta.JmsConsumerId;
 import com.rabbitmq.client.jms.meta.JmsConsumerInfo;
 import com.rabbitmq.client.jms.provider.AsyncResult;
+import com.rabbitmq.client.jms.provider.NoOpAsyncResult;
 import com.rabbitmq.client.jms.provider.ProviderConstants.ACK_TYPE;
 import com.rabbitmq.client.jms.provider.ProviderException;
 import com.rabbitmq.client.jms.provider.ProviderListener;
@@ -39,7 +41,6 @@ import com.rabbitmq.client.jms.provider.WrappedAsyncResult;
 import com.rabbitmq.client.jms.provider.amqp.message.AmqpCodec;
 import com.rabbitmq.client.jms.provider.exceptions.ProviderExceptionSupport;
 import com.rabbitmq.client.jms.provider.exceptions.ProviderOperationTimedOutException;
-import org.apache.qpid.proton.amqp.Binary;
 import org.apache.qpid.proton.amqp.messaging.Accepted;
 import org.apache.qpid.proton.amqp.messaging.Released;
 import org.apache.qpid.proton.amqp.transport.DeliveryState;
@@ -65,6 +66,10 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
     protected int deliveredCount;
     protected int dispatchedCount;
     protected boolean deferredClose;
+    // Deliveries acknowledged in a local transaction that the remote peer does not know.
+    private final List<Delivery> unsentAcknowledgements = new ArrayList<>();
+    // Deliveries acknowledged in an XA branch that a reconnect has lost.
+    private final List<Delivery> lostBranchDeliveries = new ArrayList<>();
 
     public AmqpConsumer(AmqpSession session, JmsConsumerInfo info, Receiver receiver) {
         super(info, receiver, session);
@@ -91,7 +96,8 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
         if (acknowledgementMode == Session.CLIENT_ACKNOWLEDGE
                 || acknowledgementMode == Session.AUTO_ACKNOWLEDGE
                     || acknowledgementMode == Session.DUPS_OK_ACKNOWLEDGE
-                        || acknowledgementMode == INDIVIDUAL_ACKNOWLEDGE) {
+                        || acknowledgementMode == INDIVIDUAL_ACKNOWLEDGE
+                            || acknowledgementMode == Session.SESSION_TRANSACTED) {
             // Send dispositions for any messages which were previously delivered and
             // session recovered, but were then not delivered again afterwards.
             Delivery delivery = getEndpoint().head();
@@ -347,16 +353,33 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
         LOG.debug("Accepted Ack of message: {}", envelope);
         if (!delivery.remotelySettled()) {
             if (session.isTransacted() && !getResourceInfo().isBrowser()) {
-                if (session.isTransactionInDoubt()) {
+                final AmqpTransactionContext context = session.getTransactionContext();
+                if (session.getResourceInfo().isXa() && session.isTransactionInDoubt()) {
+                    lostBranchDeliveries.add(delivery);
+                    context.registerTxConsumer(this);
                     LOG.trace("Skipping ack of message {} in failed transaction.", envelope);
                     return;
                 }
 
-                Binary txnId = session.getTransactionContext().getAmqpTransactionId();
-                if (txnId != null) {
-                    delivery.disposition(session.getTransactionContext().getTxnAcceptState());
+                if (context.isDeclareFailed() || session.isTransactionInDoubt()) {
+                    unsentAcknowledgements.add(delivery);
+                    context.registerTxConsumer(this);
+                } else if (context.getAmqpTransactionId() != null) {
+                    acceptInTransaction(context, delivery);
+                    context.registerTxConsumer(this);
+                } else if (context.isDeclareNeeded()) {
+                    context.afterDeclare(NoOpAsyncResult.INSTANCE, () -> {
+                        if (context.isDeclareFailed()) {
+                            unsentAcknowledgements.add(delivery);
+                        } else {
+                            acceptInTransaction(context, delivery);
+                        }
+                    });
+                    context.registerTxConsumer(this);
+                } else if (session.getResourceInfo().isXa()) {
+                    // An XA session is not in a transaction outside of a branch.
+                    delivery.disposition(Accepted.getInstance());
                     delivery.settle();
-                    session.getTransactionContext().registerTxConsumer(this);
                 }
             } else {
                 delivery.disposition(Accepted.getInstance());
@@ -370,6 +393,21 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
             deliveredCount--;
         }
         dispatchedCount--;
+
+        if (!delivery.isSettled()) {
+            // This keeps the delivery from being released as a prefetched message.
+            envelope.setDelivered(true);
+        }
+    }
+
+    /**
+     * Settles the delivery, so that the remote peer applies the default outcome of the
+     * link if the transaction rolls back. That outcome is modified with delivery-failed,
+     * which makes the queue count the failed delivery.
+     */
+    private void acceptInTransaction(AmqpTransactionContext context, Delivery delivery) {
+        delivery.disposition(context.getTxnAcceptState());
+        delivery.settle();
     }
 
     private void handleDisposition(JmsInboundMessageDispatch envelope, Delivery delivery, DeliveryState outcome) {
@@ -439,7 +477,9 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
             }
 
             JmsInboundMessageDispatch envelope = (JmsInboundMessageDispatch) current.getContext();
-            if (envelope.isDelivered()) {
+            if (envelope.isDelivered() && envelope.isReleased()) {
+                handleDisposition(envelope, current, Released.getInstance());
+            } else if (envelope.isDelivered()) {
                 envelope.getMessage().getFacade().setRedeliveryCount(
                     envelope.getMessage().getFacade().getRedeliveryCount() + 1);
                 envelope.setEnqueueFirst(true);
@@ -524,6 +564,12 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
     public void processDeliveryUpdates(AmqpProvider provider, Delivery delivery) throws ProviderException {
         if (delivery.getDefaultDeliveryState() == null){
             delivery.setDefaultDeliveryState(Released.getInstance());
+        }
+
+        if (delivery.getRemoteState() instanceof Released && delivery.getContext() instanceof JmsInboundMessageDispatch) {
+            // The remote peer delivers no more messages after a consumer timeout until we
+            // settle the released ones, which we do instead of delivering them.
+            ((JmsInboundMessageDispatch) delivery.getContext()).setReleased(true);
         }
 
         if (delivery.isReadable() && !delivery.isPartial()) {
@@ -673,8 +719,28 @@ public class AmqpConsumer extends AmqpAbstractResource<JmsConsumerInfo, Receiver
         tryCompleteDeferredClose();
     }
 
+    /**
+     * The remote peer returns the messages acknowledged in the transaction to the queue,
+     * so only those whose acknowledgement it has not seen are left to give back.
+     */
     public void postRollback() {
-        releasePrefetch();
+        for (Delivery delivery : unsentAcknowledgements) {
+            delivery.disposition(MODIFIED_FAILED);
+            delivery.settle();
+        }
+        unsentAcknowledgements.clear();
+        tryCompleteDeferredClose();
+    }
+
+    /**
+     * A branch that a reconnect has lost rolls back, so the messages acknowledged in it
+     * go back to the remote peer once it ends.
+     */
+    public void postLostBranch() {
+        for (Delivery delivery : lostBranchDeliveries) {
+            handleDisposition((JmsInboundMessageDispatch) delivery.getContext(), delivery, MODIFIED_FAILED);
+        }
+        lostBranchDeliveries.clear();
         tryCompleteDeferredClose();
     }
 

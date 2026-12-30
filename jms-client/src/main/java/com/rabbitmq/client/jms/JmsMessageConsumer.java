@@ -362,7 +362,15 @@ public class JmsMessageConsumer implements AutoCloseable, MessageConsumer, JmsMe
 
                 TraceableMessage facade = envelope.getMessage().getFacade();
 
-                if (consumeExpiredMessage(envelope)) {
+                if (envelope.isReleased()) {
+                    LOG.trace("{} filtered message released by the remote peer: {}", getConsumerId(), envelope);
+                    doAckReleased(envelope);
+
+                    if (timeout > 0) {
+                        timeout = Math.max(deadline - System.currentTimeMillis(), 0);
+                    }
+                    performPullIfRequired(timeout, false);
+                } else if (consumeExpiredMessage(envelope)) {
                     LOG.trace("{} filtered expired message: {}", getConsumerId(), envelope);
                     doAckExpired(envelope);
                     tracer.syncReceive(facade, address, DeliveryOutcome.EXPIRED);
@@ -581,23 +589,6 @@ public class JmsMessageConsumer implements AutoCloseable, MessageConsumer, JmsMe
         }
     }
 
-    void suspendForRollback() throws JMSException {
-        stop();
-
-        try {
-            session.getConnection().stopResource(consumerInfo);
-        } finally {
-            if (session.getTransactionContext().isActiveInThisContext(getConsumerId())) {
-                messageQueue.clear();
-            }
-        }
-    }
-
-    void resumeAfterRollback() throws JMSException {
-        start();
-        startConsumerResource();
-    }
-
     /**
      * @return the id
      */
@@ -791,7 +782,10 @@ public class JmsMessageConsumer implements AutoCloseable, MessageConsumer, JmsMe
 
                 TraceableMessage facade = envelope.getMessage().getFacade();
 
-                if (consumeExpiredMessage(envelope)) {
+                if (envelope.isReleased()) {
+                    LOG.trace("{} filtered message released by the remote peer: {}", getConsumerId(), envelope);
+                    doAckReleased(envelope);
+                } else if (consumeExpiredMessage(envelope)) {
                     LOG.trace("{} filtered expired message: {}", getConsumerId(), envelope);
                     doAckExpired(envelope);
                     tracer.asyncDeliveryInit(facade, address);

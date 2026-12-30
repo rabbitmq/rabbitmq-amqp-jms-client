@@ -2373,10 +2373,15 @@ public class TestAmqpPeer implements AutoCloseable
 
     public void expectDeclare(Binary txnId)
     {
+        expectDeclare(txnId, 0);
+    }
+
+    public void expectDeclare(Binary txnId, long responseDelay)
+    {
         TransferPayloadCompositeMatcher declareMatcher = new TransferPayloadCompositeMatcher();
         declareMatcher.setMessageContentMatcher(new EncodedAmqpValueMatcher(new Declare()));
 
-        expectTransfer(declareMatcher, nullValue(), new Declared().setTxnId(txnId), true);
+        expectTransfer(declareMatcher, nullValue(), false, true, new Declared().setTxnId(txnId), true, 0, responseDelay);
     }
 
     public void expectDeclareButDoNotRespond()
@@ -2400,6 +2405,10 @@ public class TestAmqpPeer implements AutoCloseable
     }
 
     public void expectDischarge(Binary txnId, boolean dischargeState, ListDescribedType responseState) {
+        expectDischarge(txnId, dischargeState, responseState, 0);
+    }
+
+    public void expectDischarge(Binary txnId, boolean dischargeState, ListDescribedType responseState, long responseDelay) {
         // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
         // and reply with given response and settled disposition to indicate the outcome.
         Discharge discharge = new Discharge();
@@ -2409,7 +2418,7 @@ public class TestAmqpPeer implements AutoCloseable
         TransferPayloadCompositeMatcher dischargeMatcher = new TransferPayloadCompositeMatcher();
         dischargeMatcher.setMessageContentMatcher(new EncodedAmqpValueMatcher(discharge));
 
-        expectTransfer(dischargeMatcher, nullValue(), responseState, true);
+        expectTransfer(dischargeMatcher, nullValue(), false, true, responseState, true, 0, responseDelay);
     }
 
     public void expectDischargeButDoNotRespond(Binary txnId, boolean dischargeState) {
@@ -2437,6 +2446,11 @@ public class TestAmqpPeer implements AutoCloseable
 
     public void remotelyCloseLastCoordinatorLink(boolean expectDetachResponse, boolean closed, Symbol errorType, String errorMessage)
     {
+        remotelyCloseLastCoordinatorLink(expectDetachResponse, closed, errorType, errorMessage, 0);
+    }
+
+    public void remotelyCloseLastCoordinatorLink(boolean expectDetachResponse, boolean closed, Symbol errorType, String errorMessage, long delayBeforeSend)
+    {
         // Now remotely end the last attached transaction coordinator
         synchronized (_handlersLock) {
             CompositeAmqpPeerRunnable comp = insertCompsiteActionForLastHandler();
@@ -2453,6 +2467,7 @@ public class TestAmqpPeer implements AutoCloseable
 
             // The response frame channel will be dynamically set based on the previous frames. Using the -1 is an illegal placeholder.
             final FrameSender frameSender = new FrameSender(this, FrameType.AMQP, -1, detachFrame, null);
+            frameSender.setSendDelay(delayBeforeSend);
             frameSender.setValueProvider(new ValueProvider() {
                 @Override
                 public void setValues() {
@@ -2480,20 +2495,15 @@ public class TestAmqpPeer implements AutoCloseable
 
     public void remotelyCloseLastCoordinatorLinkOnDischarge(Binary txnId, boolean dischargeState)
     {
-        remotelyCloseLastCoordinatorLinkOnDischarge(txnId, dischargeState, true, true, TransactionError.TRANSACTION_ROLLBACK, "Discharge of TX failed.", false, null);
-    }
-
-    public void remotelyCloseLastCoordinatorLinkOnDischarge(Binary txnId, boolean dischargeState, boolean pipelinedDeclare, Binary nextTxnId)
-    {
-        remotelyCloseLastCoordinatorLinkOnDischarge(txnId, dischargeState, true, true, TransactionError.TRANSACTION_ROLLBACK, "Discharge of TX failed.", pipelinedDeclare, nextTxnId);
+        remotelyCloseLastCoordinatorLinkOnDischarge(txnId, dischargeState, true, true, TransactionError.TRANSACTION_ROLLBACK, "Discharge of TX failed.");
     }
 
     public void remotelyCloseLastCoordinatorLinkOnDischarge(Binary txnId, boolean dischargeState, Symbol errorType, String errorMessage)
     {
-        remotelyCloseLastCoordinatorLinkOnDischarge(txnId, dischargeState, true, true, errorType, errorMessage, false, null);
+        remotelyCloseLastCoordinatorLinkOnDischarge(txnId, dischargeState, true, true, errorType, errorMessage);
     }
 
-    public void remotelyCloseLastCoordinatorLinkOnDischarge(Binary txnId, boolean dischargeState, boolean expectDetachResponse, boolean closed, Symbol errorType, String errorMessage, boolean pipelinedDeclare, Binary nextTxnId) {
+    public void remotelyCloseLastCoordinatorLinkOnDischarge(Binary txnId, boolean dischargeState, boolean expectDetachResponse, boolean closed, Symbol errorType, String errorMessage) {
         // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
         // and reply with given response and settled disposition to indicate the outcome.
         Discharge discharge = new Discharge();
@@ -2504,15 +2514,6 @@ public class TestAmqpPeer implements AutoCloseable
         dischargeMatcher.setMessageContentMatcher(new EncodedAmqpValueMatcher(discharge));
 
         expectTransfer(dischargeMatcher, nullValue(), false, false, null, false);
-
-        if (pipelinedDeclare) {
-            Declare declare = new Declare();
-
-            TransferPayloadCompositeMatcher declareMatcher = new TransferPayloadCompositeMatcher();
-            declareMatcher.setMessageContentMatcher(new EncodedAmqpValueMatcher(declare));
-
-            expectTransfer(declareMatcher, nullValue(), false, false, new Declared().setTxnId(nextTxnId), true);
-        }
 
         remotelyCloseLastCoordinatorLink(expectDetachResponse, closed, errorType, errorMessage);
     }
@@ -2585,6 +2586,22 @@ public class TestAmqpPeer implements AutoCloseable
         List<Object> sourceFields = (List<Object>) described;
 
         return new Source(sourceFields.toArray());
+    }
+
+    public void remotelyReleaseDelivery(int deliveryId) {
+        synchronized (_handlersLock) {
+            CompositeAmqpPeerRunnable comp = insertCompsiteActionForLastHandler();
+
+            DispositionFrame disposition = new DispositionFrame()
+                .setRole(Role.SENDER)
+                .setFirst(UnsignedInteger.valueOf(deliveryId))
+                .setSettled(false)
+                .setState(new Released());
+
+            FrameSender frameSender = new FrameSender(this, FrameType.AMQP, -1, disposition, null);
+            frameSender.setValueProvider(() -> frameSender.setChannel(_lastInitiatedChannel));
+            comp.add(frameSender);
+        }
     }
 
     public void remotelyEndLastOpenedSession(boolean expectEndResponse) {

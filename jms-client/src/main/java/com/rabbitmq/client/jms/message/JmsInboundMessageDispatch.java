@@ -32,6 +32,7 @@ public class JmsInboundMessageDispatch extends JmsAbstractResourceId {
     private boolean enqueueFirst;
     private boolean delivered;
     private boolean recovered;
+    private volatile boolean released;
 
     private transient JmsConsumerInfo consumerInfo;
     private transient String stringView;
@@ -82,6 +83,17 @@ public class JmsInboundMessageDispatch extends JmsAbstractResourceId {
 
     public void setRecovered(boolean recovered) {
         this.recovered = recovered;
+    }
+
+    /**
+     * @return true if the remote peer has taken the message back, for example after a consumer timeout.
+     */
+    public boolean isReleased() {
+        return released;
+    }
+
+    public void setReleased(boolean released) {
+        this.released = released;
     }
 
     public int getRedeliveryCount() {

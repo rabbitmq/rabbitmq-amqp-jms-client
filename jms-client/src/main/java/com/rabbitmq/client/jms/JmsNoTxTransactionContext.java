@@ -20,7 +20,6 @@ import jakarta.jms.JMSException;
 
 import com.rabbitmq.client.jms.message.JmsInboundMessageDispatch;
 import com.rabbitmq.client.jms.message.JmsOutboundMessageDispatch;
-import com.rabbitmq.client.jms.meta.JmsResourceId;
 import com.rabbitmq.client.jms.meta.JmsTransactionId;
 import com.rabbitmq.client.jms.provider.Provider;
 import com.rabbitmq.client.jms.provider.ProviderConstants.ACK_TYPE;
@@ -79,11 +78,6 @@ public class JmsNoTxTransactionContext implements JmsTransactionContext {
 
     @Override
     public boolean isInTransaction() {
-        return false;
-    }
-
-    @Override
-    public boolean isActiveInThisContext(JmsResourceId resouceId) {
         return false;
     }
 

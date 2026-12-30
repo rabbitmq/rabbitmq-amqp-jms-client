@@ -29,7 +29,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import javax.transaction.xa.XAException;
+
 import com.rabbitmq.client.jms.exceptions.JmsConnectionFailedException;
+import com.rabbitmq.client.jms.meta.JmsXaRequest;
+import com.rabbitmq.client.jms.provider.exceptions.ProviderOperationTimedOutException;
+import com.rabbitmq.client.jms.provider.exceptions.ProviderXaException;
 import com.rabbitmq.client.jms.exceptions.JmsExceptionSupport;
 import com.rabbitmq.client.jms.message.JmsInboundMessageDispatch;
 import com.rabbitmq.client.jms.message.JmsMessage;
@@ -118,6 +123,7 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
     private final AtomicLong tempDestIdGenerator = new AtomicLong();
     private final AtomicLong transactionIdGenerator = new AtomicLong();
     private final AtomicLong connectionConsumerIdGenerator = new AtomicLong();
+    private final AtomicLong interruptions = new AtomicLong();
     private final Map<AsyncResult, AsyncResult> requests = new ConcurrentHashMap<>();
 
     protected JmsConnection(final JmsConnectionInfo connectionInfo, Provider provider) throws JMSException {
@@ -560,6 +566,13 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
         return result;
     }
 
+    /**
+     * The number of times that the connection to the remote peer was interrupted or failed.
+     */
+    long getInterruptions() {
+        return interruptions.get();
+    }
+
     protected void removeSession(JmsSessionInfo sessionInfo) {
         sessions.remove(sessionInfo.getId());
     }
@@ -720,27 +733,6 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
         }
     }
 
-    void stopResource(JmsResource resource) throws JMSException {
-        stopResource(resource, null);
-    }
-
-    void stopResource(JmsResource resource, ProviderSynchronization synchronization) throws JMSException {
-        checkClosedOrFailed();
-
-        try {
-            ProviderFuture request = provider.newProviderFuture(synchronization);
-            requests.put(request, request);
-            try {
-                provider.stop(resource, request);
-                request.sync();
-            } finally {
-                requests.remove(request);
-            }
-        } catch (Exception ioe) {
-            throw JmsExceptionSupport.create(ioe);
-        }
-    }
-
     void destroyResource(JmsResource resource) throws JMSException {
         destroyResource(resource, null);
     }
@@ -788,8 +780,13 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
 
         try {
             ProviderFuture request = provider.newProviderFuture(synchronization);
-            provider.acknowledge(envelope, ackType, request);
-            request.sync();
+            requests.put(request, request);
+            try {
+                provider.acknowledge(envelope, ackType, request);
+                request.sync();
+            } finally {
+                requests.remove(request);
+            }
         } catch (Exception ioe) {
             throw JmsExceptionSupport.create(ioe);
         }
@@ -872,6 +869,61 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
         } catch (Exception ioe) {
             throw JmsExceptionSupport.create(ioe);
         }
+    }
+
+    JmsXASession createXASessionInternal() throws JMSException {
+        checkClosedOrFailed();
+        createJmsConnection();
+        JmsXASession result = newXASession(getNextSessionId());
+        if (started.get()) {
+            result.start();
+        }
+        return result;
+    }
+
+    protected JmsXASession newXASession(JmsSessionId sessionId) throws JMSException {
+        return new JmsXASession(this, sessionId);
+    }
+
+    /**
+     * Runs an operation on an XA branch.
+     *
+     * @param xaRequest
+     *        describes the operation.
+     *
+     * @throws XAException if the operation fails.
+     */
+    void xa(JmsXaRequest xaRequest) throws XAException {
+        try {
+            checkClosedOrFailed();
+        } catch (JMSException e) {
+            throw xaException(XAException.XAER_RMFAIL, e);
+        }
+
+        ProviderFuture request = provider.newProviderFuture(null);
+        requests.put(request, request);
+        try {
+            provider.xa(xaRequest, request);
+            if (getRequestTimeout() != JmsConnectionInfo.INFINITE) {
+                request.sync();
+            } else if (!request.sync(connectionInfo.getXaRequestTimeout(), TimeUnit.MILLISECONDS)) {
+                // Completes the request so that a late reply is ignored, unless it has just arrived.
+                request.onFailure(new ProviderOperationTimedOutException("Timed out waiting for " + xaRequest));
+                request.sync();
+            }
+        } catch (ProviderXaException e) {
+            throw xaException(e.getErrorCode(), e);
+        } catch (Exception e) {
+            throw xaException(XAException.XAER_RMFAIL, e);
+        } finally {
+            requests.remove(request);
+        }
+    }
+
+    private static XAException xaException(int errorCode, Throwable cause) {
+        XAException result = new XAException(errorCode);
+        result.initCause(cause);
+        return result;
     }
 
     void recover(JmsSessionId sessionId) throws JMSException {
@@ -1269,6 +1321,7 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
             LOG.info("Connection {} interrupted to server: {}:{}", connectionInfo.getId(), remoteURI.getHost(), remoteURI.getPort());
         }
 
+        interruptions.incrementAndGet();
         for (JmsSession session : sessions.values()) {
             session.onConnectionInterrupted();
         }
@@ -1394,6 +1447,7 @@ public class JmsConnection implements AutoCloseable, Connection, TopicConnection
 
         // Signal that connection dropped we need to mark transactions as
         // failed, deliver failure events to asynchronous send completions etc.
+        interruptions.incrementAndGet();
         for (JmsSession session : sessions.values()) {
             try {
                 session.onConnectionInterrupted();

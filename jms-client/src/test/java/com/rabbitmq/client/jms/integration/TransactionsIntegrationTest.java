@@ -25,15 +25,19 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -50,15 +54,17 @@ import jakarta.jms.TransactionRolledBackException;
 import com.rabbitmq.client.jms.JmsConnection;
 import com.rabbitmq.client.jms.JmsDefaultConnectionListener;
 import com.rabbitmq.client.jms.JmsOperationTimedOutException;
+import com.rabbitmq.client.jms.JmsSession;
+import com.rabbitmq.client.jms.JmsTransactionListener;
 import com.rabbitmq.client.jms.exceptions.JmsConnectionFailedException;
 import com.rabbitmq.client.jms.message.JmsInboundMessageDispatch;
 import com.rabbitmq.client.jms.policy.JmsDefaultPrefetchPolicy;
 import com.rabbitmq.client.jms.test.QpidJmsTestCase;
+import com.rabbitmq.client.jms.test.testpeer.ListDescribedType;
 import com.rabbitmq.client.jms.test.testpeer.TestAmqpPeer;
 import com.rabbitmq.client.jms.test.testpeer.basictypes.AmqpError;
 import com.rabbitmq.client.jms.test.testpeer.describedtypes.Accepted;
-import com.rabbitmq.client.jms.test.testpeer.describedtypes.Declare;
-import com.rabbitmq.client.jms.test.testpeer.describedtypes.Declared;
+import com.rabbitmq.client.jms.test.testpeer.basictypes.TransactionError;
 import com.rabbitmq.client.jms.test.testpeer.describedtypes.Error;
 import com.rabbitmq.client.jms.test.testpeer.describedtypes.Modified;
 import com.rabbitmq.client.jms.test.testpeer.describedtypes.Rejected;
@@ -68,19 +74,21 @@ import com.rabbitmq.client.jms.test.testpeer.describedtypes.sections.AmqpValueDe
 import com.rabbitmq.client.jms.test.testpeer.matchers.AcceptedMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.ErrorMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.ModifiedMatcher;
-import com.rabbitmq.client.jms.test.testpeer.matchers.ReleasedMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.SourceMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.TransactionalStateMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.sections.MessageAnnotationsSectionMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.sections.MessageHeaderSectionMatcher;
 import com.rabbitmq.client.jms.test.testpeer.matchers.sections.TransferPayloadCompositeMatcher;
-import com.rabbitmq.client.jms.test.testpeer.matchers.types.EncodedAmqpValueMatcher;
 import org.apache.qpid.proton.amqp.Binary;
 import org.apache.qpid.proton.amqp.DescribedType;
 import org.apache.qpid.proton.amqp.Symbol;
 import org.apache.qpid.proton.amqp.UnsignedInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -103,14 +111,21 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
             Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
+
+            producer.send(session.createMessage());
 
             // Closed session should roll-back the TX with a failed discharge
             testPeer.expectDischarge(txnId, true);
             testPeer.expectEnd();
-
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
 
             session.close();
 
@@ -131,11 +146,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a Declared disposition state containing the txnId.
-            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId1);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
@@ -146,19 +156,9 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             // Expect the message which was sent under the current transaction. Check it carries
             // TransactionalState with the above txnId but has no outcome. Respond with a
             // TransactionalState with Accepted outcome.
-            TransferPayloadCompositeMatcher messageMatcher = new TransferPayloadCompositeMatcher();
-            messageMatcher.setHeadersMatcher(new MessageHeaderSectionMatcher(true));
-            messageMatcher.setMessageAnnotationsMatcher(new MessageAnnotationsSectionMatcher(true));
-
-            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId1));
-            stateMatcher.withOutcome(nullValue());
-
-            TransactionalState txState = new TransactionalState();
-            txState.setTxnId(txnId1);
-            txState.setOutcome(new Accepted());
-
-            testPeer.expectTransfer(messageMatcher, stateMatcher, txState, true);
+            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId1);
+            expectTransactionalTransfer(testPeer, txnId1);
 
             producer.send(session.createMessage());
 
@@ -166,19 +166,58 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             // and reply with rejected and settled disposition to indicate the commit failed
             testPeer.expectDischarge(txnId1, false, new Rejected());
 
-            // Then expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId2);
-
             try {
                 session.commit();
                 fail("Commit operation should have failed.");
             } catch (TransactionRolledBackException jmsTxRb) {
             }
 
-            // session should roll back on close
-            testPeer.expectDischarge(txnId2, true);
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testTransactionCommitFailWithRollbackError() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            JmsTransactionListener listener = Mockito.mock(JmsTransactionListener.class);
+            ((JmsSession) session).getTransactionContext().setListener(listener);
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId1);
+            expectTransactionalTransfer(testPeer, txnId1);
+
+            producer.send(session.createMessage());
+
+            // Reply to the 'discharge' with a rejected outcome carrying the rollback error.
+            Error rejectError = new Error();
+            rejectError.setCondition(TransactionError.TRANSACTION_ROLLBACK);
+            rejectError.setDescription("queue 'myQueue' does not support transactions");
+            testPeer.expectDischarge(txnId1, false, new Rejected().setError(rejectError));
+
+            try {
+                session.commit();
+                fail("Commit operation should have failed.");
+            } catch (TransactionRolledBackException jmsTxRb) {
+                assertTrue(jmsTxRb.getMessage().contains("does not support transactions"));
+            }
+            Mockito.verify(listener).onTransactionRolledBack();
+
             testPeer.expectClose();
             connection.close();
 
@@ -196,11 +235,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a Declared disposition state containing the txnId.
-            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId1);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
@@ -211,19 +245,9 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             // Expect the message which was sent under the current transaction. Check it carries
             // TransactionalState with the above txnId but has no outcome. Respond with a
             // TransactionalState with Accepted outcome.
-            TransferPayloadCompositeMatcher messageMatcher = new TransferPayloadCompositeMatcher();
-            messageMatcher.setHeadersMatcher(new MessageHeaderSectionMatcher(true));
-            messageMatcher.setMessageAnnotationsMatcher(new MessageAnnotationsSectionMatcher(true));
-
-            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId1));
-            stateMatcher.withOutcome(nullValue());
-
-            TransactionalState txState = new TransactionalState();
-            txState.setTxnId(txnId1);
-            txState.setOutcome(new Accepted());
-
-            testPeer.expectTransfer(messageMatcher, stateMatcher, txState, true);
+            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId1);
+            expectTransactionalTransfer(testPeer, txnId1);
 
             producer.send(session.createMessage());
 
@@ -232,29 +256,16 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             Rejected commitFailure = new Rejected(new Error(Symbol.valueOf("failed"), "Unknown error"));
             testPeer.expectDischarge(txnId1, false, commitFailure);
 
-            // Then expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId2);
-
             try {
                 session.commit();
                 fail("Commit operation should have failed.");
             } catch (TransactionRolledBackException jmsTxRb) {
             }
 
-            // Expect the message which was sent under the current transaction. Check it carries
-            // TransactionalState with the above txnId but has no outcome. Respond with a
-            // TransactionalState with Accepted outcome.
-            stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId2));
-            stateMatcher.withOutcome(nullValue());
-
-            txState = new TransactionalState();
-            txState.setTxnId(txnId2);
-            txState.setOutcome(new Accepted());
-
-            testPeer.expectTransfer(messageMatcher, stateMatcher, txState, true);
+            // The next send declares the next transaction.
+            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
+            testPeer.expectDeclare(txnId2);
+            expectTransactionalTransfer(testPeer, txnId2);
             testPeer.expectDischarge(txnId2, true);
 
             producer.send(session.createMessage());
@@ -276,11 +287,8 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a Declared disposition state containing the txnId.
             Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId1);
 
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
@@ -292,19 +300,8 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             // Expect the message which was sent under the current transaction. Check it carries
             // TransactionalState with the above txnId but has no outcome. Respond with a
             // TransactionalState with Accepted outcome.
-            TransferPayloadCompositeMatcher messageMatcher = new TransferPayloadCompositeMatcher();
-            messageMatcher.setHeadersMatcher(new MessageHeaderSectionMatcher(true));
-            messageMatcher.setMessageAnnotationsMatcher(new MessageAnnotationsSectionMatcher(true));
-
-            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId1));
-            stateMatcher.withOutcome(nullValue());
-
-            TransactionalState txState = new TransactionalState();
-            txState.setTxnId(txnId1);
-            txState.setOutcome(new Accepted());
-
-            testPeer.expectTransfer(messageMatcher, stateMatcher, txState, true);
+            testPeer.expectDeclare(txnId1);
+            expectTransactionalTransfer(testPeer, txnId1);
 
             producer.send(session.createMessage());
 
@@ -313,28 +310,15 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             Rejected commitFailure = new Rejected(new Error(Symbol.valueOf("failed"), "Unknown error"));
             testPeer.expectDischarge(txnId1, true, commitFailure);
 
-            // Then expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            testPeer.expectDeclare(txnId2);
-
             try {
                 session.rollback();
                 fail("Rollback operation should have failed.");
             } catch (JMSException jmsex) {
             }
 
-            // Expect the message which was sent under the current transaction. Check it carries
-            // TransactionalState with the above txnId but has no outcome. Respond with a
-            // TransactionalState with Accepted outcome.
-            stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId2));
-            stateMatcher.withOutcome(nullValue());
-
-            txState = new TransactionalState();
-            txState.setTxnId(txnId2);
-            txState.setOutcome(new Accepted());
-
-            testPeer.expectTransfer(messageMatcher, stateMatcher, txState, true);
+            // The next send declares the next transaction.
+            testPeer.expectDeclare(txnId2);
+            expectTransactionalTransfer(testPeer, txnId2);
             testPeer.expectDischarge(txnId2, true);
 
             producer.send(session.createMessage());
@@ -393,23 +377,21 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
             testPeer.expectReceiverAttach();
             testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), transferCount);
 
-            for (int i = 1; i <= consumeCount; i++) {
-                // Then expect an *settled* TransactionalState disposition for each message once received by the consumer
-                TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
-                stateMatcher.withTxnId(equalTo(txnId));
-                stateMatcher.withOutcome(new AcceptedMatcher());
+            // The first acknowledgement declares the transaction.
+            Binary txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
+            testPeer.expectDeclare(txnId);
 
+            // Then expect a *settled* TransactionalState disposition for each message once received by the consumer
+            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
+            stateMatcher.withTxnId(equalTo(txnId));
+            stateMatcher.withOutcome(new AcceptedMatcher());
+            for (int i = 1; i <= consumeCount; i++) {
                 testPeer.expectDisposition(true, stateMatcher);
             }
 
@@ -449,11 +431,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 // and reply with accepted and settled disposition to indicate the commit succeeded
                 testPeer.expectDischarge(txnId, false);
 
-                // Then expect an unsettled 'declare' transfer to the txn coordinator, and
-                // reply with a declared disposition state containing the txnId.
-                txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-                testPeer.expectDeclare(txnId);
-
                 // Now the deferred close should be performed.
                 testPeer.expectDetach(true, true, true);
 
@@ -462,11 +439,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
                 // and reply with accepted and settled disposition to indicate the commit succeeded
                 testPeer.expectDischarge(txnId, false);
-
-                // Then expect an unsettled 'declare' transfer to the txn coordinator, and
-                // reply with a declared disposition state containing the txnId.
-                txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-                testPeer.expectDeclare(txnId);
             }
 
             session.commit();
@@ -483,7 +455,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 messageConsumer.close();
             }
 
-            testPeer.expectDischarge(txnId, true);
             testPeer.expectClose();
 
             connection.close();
@@ -502,11 +473,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
@@ -521,16 +487,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             messageConsumer.close();
 
-            // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
-            // and reply with accepted and settled disposition to indicate the commit succeeded
-            testPeer.expectDischarge(txnId, false);
-
-            // Then expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId);
-            testPeer.expectDischarge(txnId, true);
-
+            // The transaction has no work, so the commit sends nothing.
             session.commit();
 
             testPeer.expectClose();
@@ -550,11 +507,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
@@ -569,16 +521,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             messageConsumer.close();
 
-            // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
-            // and reply with accepted and settled disposition to indicate the commit succeeded
-            testPeer.expectDischarge(txnId, true);
-
-            // Then expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId);
-            testPeer.expectDischarge(txnId, true);
-
+            // The transaction has no work, so the rollback sends nothing.
             session.rollback();
 
             testPeer.expectClose();
@@ -598,17 +541,16 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a Declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
             // Create a producer to use in provoking creation of the AMQP transaction
             testPeer.expectSenderAttach();
             MessageProducer producer = session.createProducer(queue);
+
+            // The send declares the transaction.
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
 
             // Expect the message which was sent under the current transaction. Check it carries
             // TransactionalState with the above txnId but has no outcome. Respond with a
@@ -647,17 +589,16 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a Declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
             // Create a producer to use in provoking creation of the AMQP transaction
             testPeer.expectSenderAttach();
             MessageProducer producer = session.createProducer(queue);
+
+            // The first send declares the transaction.
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
 
             // Expect the message which was sent under the current transaction. Check it carries
             // TransactionalState with the above txnId but has no outcome. Respond with a
@@ -728,16 +669,15 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
             testPeer.expectReceiverAttach();
             testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), transferCount);
+
+            // The first acknowledgement declares the transaction.
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
 
             for (int i = 1; i <= consumeCount; i++) {
                 // Then expect a *settled* TransactionalState disposition for each message once received by the consumer
@@ -757,10 +697,9 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 assertTrue(receivedMessage instanceof TextMessage);
             }
 
-            // Expect the consumer to be 'stopped' prior to rollback by issuing a 'drain'
-            testPeer.expectLinkFlow(true, true, greaterThan(UnsignedInteger.ZERO));
-
             if (closeConsumer) {
+                // Expect the consumer to be 'stopped' prior to closing by issuing a 'drain'
+                testPeer.expectLinkFlow(true, true, greaterThan(UnsignedInteger.ZERO));
 
                 // Expect the messages that were not consumed to be released
                 int unconsumed = transferCount - consumeCount;
@@ -772,11 +711,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 // and reply with accepted and settled disposition to indicate the rollback succeeded
                 testPeer.expectDischarge(txnId, true);
 
-                // Then expect an unsettled 'declare' transfer to the txn coordinator, and
-                // reply with a declared disposition state containing the txnId.
-                txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-                testPeer.expectDeclare(txnId);
-
                 // Now the deferred close should be performed.
                 testPeer.expectDetach(true, true, true);
 
@@ -785,24 +719,51 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
                 // and reply with accepted and settled disposition to indicate the rollback succeeded
                 testPeer.expectDischarge(txnId, true);
-
-                // Then expect an unsettled 'declare' transfer to the txn coordinator, and
-                // reply with a declared disposition state containing the txnId.
-                txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-                testPeer.expectDeclare(txnId);
-
-                // Expect the messages that were not consumed to be released
-                int unconsumed = transferCount - consumeCount;
-                for (int i = 1; i <= unconsumed; i++) {
-                    testPeer.expectDisposition(true, new ReleasedMatcher());
-                }
-
-                // Expect the consumer to be 'started' again as rollback completes
-                testPeer.expectLinkFlow(false, false, greaterThan(UnsignedInteger.ZERO));
             }
 
-            testPeer.expectDischarge(txnId, true);
             session.rollback();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    // The peer returns the settled messages to the queue, and the consumer keeps the prefetched ones.
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    @Timeout(20)
+    public void testRolledBackMessagesAreNotDeliveredFromMemory(boolean rollback) throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            final int messageCount = 3;
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            Session session = createTransactedSession(testPeer, connection);
+            expectReceiverWithMessages(testPeer, messageCount);
+            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
+
+            for (int i = 0; i < messageCount; i++) {
+                Binary txnId = new Binary(new byte[]{ (byte) i });
+                testPeer.expectDeclare(txnId);
+                testPeer.expectDisposition(true, acceptedIn(txnId));
+
+                Message message = consumer.receive(3000);
+                assertNotNull(message);
+                assertEquals(i, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+                assertFalse(message.getJMSRedelivered());
+
+                if (rollback) {
+                    testPeer.expectDischarge(txnId, true);
+                    session.rollback();
+                } else {
+                    Error error = new Error();
+                    error.setCondition(TransactionError.TRANSACTION_ROLLBACK);
+                    testPeer.expectDischarge(txnId, false, new Rejected().setError(error));
+                    assertThrows(TransactionRolledBackException.class, session::commit);
+                }
+            }
 
             testPeer.expectClose();
             connection.close();
@@ -813,7 +774,91 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
     @Test
     @Timeout(20)
-    public void testRollbackTransactedSessionWithPrefetchFullBeforeStoppingConsumer() throws Exception {
+    public void testRollbackInListenerKeepsPrefetchedMessages() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            final int messageCount = 3;
+            Connection connection = testFixture.establishConnecton(testPeer);
+
+            Session session = createTransactedSession(testPeer, connection);
+            expectReceiverWithMessages(testPeer, messageCount);
+            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
+
+            for (int i = 0; i < messageCount; i++) {
+                Binary txnId = new Binary(new byte[]{ (byte) i });
+                testPeer.expectDeclare(txnId);
+                testPeer.expectDisposition(true, acceptedIn(txnId));
+                testPeer.expectDischarge(txnId, true);
+            }
+
+            BlockingQueue<Integer> received = new LinkedBlockingQueue<>();
+            consumer.setMessageListener(message -> {
+                try {
+                    received.add(message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+                    session.rollback();
+                } catch (JMSException e) {
+                    received.add(-1);
+                }
+            });
+            connection.start();
+
+            for (int i = 0; i < messageCount; i++) {
+                assertEquals(i, received.poll(3, TimeUnit.SECONDS));
+            }
+            testPeer.waitForAllHandlersToComplete(3000);
+            assertTrue(received.isEmpty());
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    // RabbitMQ releases the messages of a consumer that timed out, and delivers
+    // no more messages to it until the client has settled them.
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    @Timeout(20)
+    public void testPrefetchedMessageReleasedByPeerIsNotDelivered(boolean listener) throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            Session session = createTransactedSession(testPeer, connection);
+            Queue queue = session.createQueue("myQueue");
+            expectReceiverWithMessages(testPeer, 2);
+            testPeer.remotelyReleaseDelivery(1);
+            MessageConsumer consumer = session.createConsumer(queue);
+
+            // The client has handled the release once it gets the reply to the attach.
+            testPeer.expectSenderAttach();
+            session.createProducer(queue);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDispositionThatIsReleasedAndSettled();
+            testPeer.expectDeclare(txnId);
+            testPeer.expectDisposition(true, acceptedIn(txnId));
+
+            BlockingQueue<Message> received = new LinkedBlockingQueue<>();
+            if (listener) {
+                consumer.setMessageListener(received::add);
+            }
+            Message message = listener ? received.poll(3, TimeUnit.SECONDS) : consumer.receive(3000);
+            assertNotNull(message);
+            assertEquals(1, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            testPeer.expectDischarge(txnId, true);
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testRollbackOfSendWithPrefetchFull() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
             final int messageCount = 5;
             Connection connection = testFixture.establishConnecton(testPeer, "?jms.prefetchPolicy.all=" + messageCount);
@@ -821,11 +866,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
-
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
 
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
@@ -840,78 +880,12 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectSenderAttach();
             MessageProducer producer = session.createProducer(queue);
 
-            // Expect the message
-            TransferPayloadCompositeMatcher messageMatcher = new TransferPayloadCompositeMatcher();
-            messageMatcher.setHeadersMatcher(new MessageHeaderSectionMatcher(true));
-            messageMatcher.setMessageAnnotationsMatcher( new MessageAnnotationsSectionMatcher(true));
-            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId));
-            stateMatcher.withOutcome(nullValue());
-
-            TransactionalState txState = new TransactionalState();
-            txState.setTxnId(txnId);
-            txState.setOutcome(new Accepted());
-
-            testPeer.expectTransfer(messageMatcher, stateMatcher, txState, true);
-
-            producer.send(session.createMessage());
-
-            // The consumer will be 'stopped' prior to rollback, however we will NOT send a 'drain' Flow
-            // frame as we have manipulated that all the credit was already used, i.e. it already stopped.
-
-            // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
-            // and reply with accepted and settled disposition to indicate the rollback succeeded
-            testPeer.expectDischarge(txnId, true);
-
-            // Now expect an unsettled 'declare' transfer to the txn coordinator for the next txn, and
-            // reply with a declared disposition state containing the txnId.
-            txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
-            session.rollback();
-
-            testPeer.expectDischarge(txnId, true);
-            testPeer.expectClose();
-            connection.close();
-
-            testPeer.waitForAllHandlersToComplete(1000);
-        }
-    }
-
-    @Test
-    @Timeout(20)
-    public void testRollbackTransactedSessionWithPrefetchFullyUtilisedByDrainWhenStoppingConsumer() throws Exception {
-        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
-            final int messageCount = 5;
-            Connection connection = testFixture.establishConnecton(testPeer, "?jms.prefetchPolicy.all=" + messageCount);
-            connection.start();
-
-            testPeer.expectBegin();
-            testPeer.expectCoordinatorAttach();
-
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
+            // Expect the message, which declares the transaction
             Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDeclare(txnId);
-
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
-            Queue queue = session.createQueue("myQueue");
-
-            // Create a consumer, expect it to flow credit, but don't send it any messages
-            testPeer.expectReceiverAttach();
-            testPeer.expectLinkFlow(false, false, equalTo(UnsignedInteger.valueOf(messageCount)));
-
-            session.createConsumer(queue);
-
-            // Create a producer to use in provoking creation of the AMQP transaction
-            testPeer.expectSenderAttach();
-            MessageProducer producer = session.createProducer(queue);
-
-            // Expect the message which provoked creating the transaction
             TransferPayloadCompositeMatcher messageMatcher = new TransferPayloadCompositeMatcher();
             messageMatcher.setHeadersMatcher(new MessageHeaderSectionMatcher(true));
             messageMatcher.setMessageAnnotationsMatcher( new MessageAnnotationsSectionMatcher(true));
-
             TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
             stateMatcher.withTxnId(equalTo(txnId));
             stateMatcher.withOutcome(nullValue());
@@ -924,25 +898,12 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             producer.send(session.createMessage());
 
-            // Expect the consumer to be 'stopped' prior to rollback by issuing a 'drain' Flow.
-            // Action the drain by filling the prefetch (which is equivalent to this having happened while
-            // the Flow was in flight to the peer), and then DONT send a flow frame back to the client
-            // as it can tell from the messages that all the credit has been used.
-            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
-                                                       messageCount, true, false, equalTo(UnsignedInteger.valueOf(messageCount)), 1, false);
-
             // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
             // and reply with accepted and settled disposition to indicate the rollback succeeded
             testPeer.expectDischarge(txnId, true);
 
-            // Then expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
             session.rollback();
 
-            testPeer.expectDischarge(txnId, true);
             testPeer.expectClose();
             connection.close();
 
@@ -960,11 +921,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             String queueName = "myQueue";
             Queue queue = session.createQueue(queueName);
@@ -978,7 +934,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             testPeer.expectReceiverAttach(notNullValue(), sourceMatcher);
             testPeer.expectLinkFlow();
-            testPeer.expectDischarge(txnId, true);
             session.createConsumer(queue);
 
             testPeer.expectClose();
@@ -1003,15 +958,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             testPeer.expectCoordinatorAttach(sourceMatcher);
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
             connection.createSession(true, Session.SESSION_TRANSACTED);
-
-            //Expect rollback on close
-            testPeer.expectDischarge(txnId, true);
 
             testPeer.expectClose();
             connection.close();
@@ -1030,22 +977,78 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-
-            testPeer.expectDeclare(txnId1);
-            testPeer.remotelyCloseLastCoordinatorLinkOnDischarge(txnId1, false, true, txnId2);
-            testPeer.expectCoordinatorAttach();
-            testPeer.expectDeclare(txnId2);
-            testPeer.expectDischarge(txnId2, true);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
+
+            producer.send(session.createMessage());
+
+            testPeer.remotelyCloseLastCoordinatorLinkOnDischarge(txnId, false);
+            // The next transaction gets a new coordinator link.
+            testPeer.expectCoordinatorAttach();
 
             try {
                 session.commit();
                 fail("Transaction should have rolled back");
             } catch (TransactionRolledBackException ex) {
                 LOG.info("Caught expected TransactionRolledBackException");
+            }
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testAcknowledgementsAfterCoordinatorRemotelyClosedAreGivenBack() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
+                                                       2, false, false, greaterThan(UnsignedInteger.ZERO), 1, false, true);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
+            stateMatcher.withTxnId(equalTo(txnId));
+            stateMatcher.withOutcome(new AcceptedMatcher());
+            testPeer.expectDisposition(true, stateMatcher);
+            testPeer.remotelyCloseLastCoordinatorLink();
+
+            MessageConsumer consumer = session.createConsumer(queue);
+            Message message = consumer.receive(3000);
+            assertNotNull(message);
+            assertEquals(0, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+            testPeer.waitForAllHandlersToComplete(2000);
+
+            message = consumer.receive(3000);
+            assertNotNull(message);
+            assertEquals(1, message.getIntProperty(TestAmqpPeer.MESSAGE_NUMBER));
+
+            // The peer has not seen the second acknowledgement, so the client gives that message back.
+            testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)), 2, 2);
+            testPeer.expectCoordinatorAttach();
+            try {
+                session.commit();
+                fail("Transaction should have rolled back");
+            } catch (TransactionRolledBackException ex) {
             }
 
             testPeer.expectClose();
@@ -1065,18 +1068,23 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
             Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
             testPeer.remotelyCloseLastCoordinatorLink();
 
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            producer.send(session.createMessage());
 
             testPeer.waitForAllHandlersToComplete(2000);
 
+            // The next transaction gets a new coordinator link.
             testPeer.expectCoordinatorAttach();
-            testPeer.expectDeclare(txnId);
-
-            testPeer.expectDischarge(txnId, true);
 
             try {
                 session.commit();
@@ -1102,16 +1110,21 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-
-            testPeer.expectDeclare(txnId1);
-            testPeer.remotelyCloseLastCoordinatorLinkOnDischarge(txnId1, true, true, txnId2);
-            testPeer.expectCoordinatorAttach();
-            testPeer.expectDeclare(txnId2);
-            testPeer.expectDischarge(txnId2, true);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
+
+            producer.send(session.createMessage());
+
+            testPeer.remotelyCloseLastCoordinatorLinkOnDischarge(txnId, true);
+            // The next transaction gets a new coordinator link.
+            testPeer.expectCoordinatorAttach();
 
             try {
                 session.rollback();
@@ -1137,18 +1150,23 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
             Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
             testPeer.remotelyCloseLastCoordinatorLink();
 
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            producer.send(session.createMessage());
 
             testPeer.waitForAllHandlersToComplete(2000);
 
+            // The next transaction gets a new coordinator link.
             testPeer.expectCoordinatorAttach();
-            testPeer.expectDeclare(txnId);
-
-            testPeer.expectDischarge(txnId, true);
 
             try {
                 session.rollback();
@@ -1174,33 +1192,27 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a Declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
-            // Create a producer to use in provoking creation of the AMQP transaction
             testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
 
             // Close the link, the messages should now just get dropped on the floor.
             testPeer.remotelyCloseLastCoordinatorLink();
 
-            MessageProducer producer = session.createProducer(queue);
+            producer.send(session.createMessage());
 
             testPeer.waitForAllHandlersToComplete(2000);
 
             producer.send(session.createMessage());
 
             // Expect that a new link will be created in order to start the next TX.
-            txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
             testPeer.expectCoordinatorAttach();
-            testPeer.expectDeclare(txnId);
-
-            // Expect that the session TX will rollback on close.
-            testPeer.expectDischarge(txnId, true);
 
             try {
                 session.commit();
@@ -1225,11 +1237,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a Declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
@@ -1238,10 +1245,19 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectReceiverAttach();
             testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, amqpValueNullContent);
 
+            MessageConsumer consumer = session.createConsumer(queue);
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
+
             // Close the link, the messages should now just get dropped on the floor.
             testPeer.remotelyCloseLastCoordinatorLink();
 
-            MessageConsumer consumer = session.createConsumer(queue);
+            producer.send(session.createMessage());
 
             testPeer.waitForAllHandlersToComplete(2000);
 
@@ -1250,13 +1266,11 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             Message received = consumer.receive();
             assertNotNull(received);
 
-            // Expect that a new link will be created in order to start the next TX.
-            txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectCoordinatorAttach();
-            testPeer.expectDeclare(txnId);
+            // The commit fails, so the message goes back to the peer.
+            testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)));
 
-            // Expect that the session TX will rollback on close.
-            testPeer.expectDischarge(txnId, true);
+            // Expect that a new link will be created in order to start the next TX.
+            testPeer.expectCoordinatorAttach();
 
             try {
                 session.commit();
@@ -1273,7 +1287,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
     @Test
     @Timeout(20)
-    public void testSessionCreateFailsOnDeclareTimeout() throws Exception {
+    public void testCommitFailsWhenDeclareTimesOut() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
             JmsConnection connection = (JmsConnection) testFixture.establishConnecton(testPeer);
             connection.setRequestTimeout(500);
@@ -1281,18 +1295,32 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            // The send waits for the declare, and is dropped once the declare times out.
             testPeer.expectDeclareButDoNotRespond();
-            // Expect the AMQP session to be closed due to the JMS session creation failure.
-            testPeer.expectEnd();
+
+            producer.send(session.createMessage());
 
             try {
-                connection.createSession(true, Session.SESSION_TRANSACTED);
-                fail("Should have timed out waiting for declare.");
-            } catch (JmsOperationTimedOutException jmsEx) {
-            } catch (Throwable error) {
-                fail("Should have caught an timed out exception:");
-                LOG.error("Caught -> ", error);
+                session.commit();
+                fail("Commit operation should have failed.");
+            } catch (TransactionRolledBackException jmsTxRb) {
+                assertTrue(jmsTxRb.getMessage().contains("Timed out waiting for declare"), jmsTxRb.getMessage());
             }
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
+            testPeer.expectDischarge(txnId, false);
+
+            producer.send(session.createMessage());
+            session.commit();
 
             testPeer.expectClose();
             connection.close();
@@ -1303,7 +1331,53 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
     @Test
     @Timeout(20)
-    public void testSessionCreateFailsOnDeclareRejection() throws Exception {
+    public void testDeclaredOutcomeAfterTimeoutRollsBackAndCommitFails() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            JmsConnection connection = (JmsConnection) testFixture.establishConnecton(testPeer);
+            connection.setRequestTimeout(500);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            Binary txnId1 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
+            testPeer.expectDeclare(txnId1, 1000);
+            testPeer.expectDischarge(txnId1, true);
+
+            producer.send(session.createMessage());
+
+            testPeer.waitForAllHandlersToComplete(3000);
+
+            try {
+                session.commit();
+                fail("Commit operation should have failed.");
+            } catch (TransactionRolledBackException jmsTxRb) {
+            }
+
+            Binary txnId2 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId2);
+            expectTransactionalTransfer(testPeer, txnId2);
+            testPeer.expectDischarge(txnId2, false);
+
+            producer.send(session.createMessage());
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testCommitFailsWhenDeclareIsRejected() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
             Connection connection = testFixture.establishConnecton(testPeer);
             connection.start();
@@ -1311,18 +1385,40 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a Rejected disposition state to indicate failure.
-            testPeer.expectDeclareAndReject();
-            // Expect the AMQP session to be closed due to the JMS session creation failure.
-            testPeer.expectEnd();
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
 
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+            MessageConsumer consumer = session.createConsumer(queue);
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            // Neither the send nor the acknowledgement reaches the peer.
+            testPeer.expectDeclareAndReject();
+
+            producer.send(session.createMessage());
+
+            Message message = consumer.receive(3000);
+            assertNotNull(message);
+            assertFalse(message.getJMSRedelivered());
+
+            // The peer has not seen the acknowledgement, so the client gives the message back.
+            testPeer.expectDisposition(true, new ModifiedMatcher().withDeliveryFailed(equalTo(true)));
             try {
-                connection.createSession(true, Session.SESSION_TRANSACTED);
-                fail("should have thrown");
-            } catch (JMSException jmse) {
-                // Expected
+                session.commit();
+                fail("Commit operation should have failed.");
+            } catch (TransactionRolledBackException jmsTxRb) {
             }
+
+            // The next transaction is declared.
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
+            producer.send(session.createMessage());
+            testPeer.expectDischarge(txnId, false);
+            session.commit();
 
             testPeer.expectClose();
             connection.close();
@@ -1374,17 +1470,24 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
             Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
             testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
+
+            producer.send(session.createMessage());
 
             // Closed session should roll-back the TX with a failed discharge
             testPeer.expectDischargeButDoNotRespond(txnId, true);
 
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
-
             try {
                 session.close();
-                fail("Should have timed out waiting for declare.");
+                fail("Should have timed out waiting for discharge.");
             } catch (JmsOperationTimedOutException jmsEx) {
             } catch (Throwable error) {
                 fail("Should have caught an timed out exception:");
@@ -1409,24 +1512,25 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId1);
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
+
+            producer.send(session.createMessage());
 
             // Expect discharge but don't respond so that the request timeout kicks in and fails
-            // the discharge.  The pipelined declare should arrive as well and be discharged as the
-            // client attempts to recover to a known good state.
-            testPeer.expectDischargeButDoNotRespond(txnId1, true);
-
-            // Session should throw from the rollback and then try and recover.
-            testPeer.expectDeclare(txnId2);
-            testPeer.expectDischarge(txnId2, true);
-
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            // the discharge.
+            testPeer.expectDischargeButDoNotRespond(txnId, true);
 
             try {
                 session.rollback();
-                fail("Should have timed out waiting for declare.");
+                fail("Should have timed out waiting for discharge.");
             } catch (JmsOperationTimedOutException jmsEx) {
             } catch (Throwable error) {
                 fail("Should have caught an timed out exception:");
@@ -1451,29 +1555,30 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId1);
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
+
+            producer.send(session.createMessage());
 
             // Expect discharge but don't respond so that the request timeout kicks in and fails
-            // the discharge.  The pipelined declare should arrive as well and we respond with
-            // successful declare.
-            testPeer.expectDischargeButDoNotRespond(txnId1, false);
-            testPeer.expectDeclare(txnId2);
-
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            // the discharge.
+            testPeer.expectDischargeButDoNotRespond(txnId, false);
 
             try {
                 session.commit();
-                fail("Should have timed out waiting for declare.");
+                fail("Should have timed out waiting for discharge.");
             } catch (JmsOperationTimedOutException jmsEx) {
             } catch (Throwable error) {
                 fail("Should have caught an timed out exception:");
                 LOG.error("Caught -> ", error);
             }
-
-            // Session rolls back on close
-            testPeer.expectDischarge(txnId2, true);
 
             testPeer.expectClose();
             connection.close();
@@ -1484,7 +1589,299 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
     @Test
     @Timeout(20)
-    public void testTransactionCommitTimesOutAndNoNextBeginTimesOut() throws Exception {
+    public void testDischargeOutcomeAfterTimeoutLeavesNextTransactionAlone() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            JmsConnection connection = (JmsConnection) testFixture.establishConnecton(testPeer);
+            connection.setRequestTimeout(1000);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+            MessageConsumer consumer = session.createConsumer(queue);
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId1);
+            expectTransactionalTransfer(testPeer, txnId1);
+
+            producer.send(session.createMessage());
+
+            testPeer.waitForAllHandlersToComplete(3000);
+
+            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
+            testPeer.expectDischarge(txnId1, false, new Accepted(), 1500);
+            testPeer.expectDeclare(txnId2);
+            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
+            stateMatcher.withTxnId(equalTo(txnId2));
+            stateMatcher.withOutcome(new AcceptedMatcher());
+            testPeer.expectDisposition(true, stateMatcher);
+
+            try {
+                session.commit();
+                fail("Should have timed out waiting for discharge.");
+            } catch (JmsOperationTimedOutException jmsEx) {
+            }
+
+            assertNotNull(consumer.receive(3000));
+
+            testPeer.waitForAllHandlersToComplete(3000);
+
+            testPeer.expectDischarge(txnId2, false);
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    private enum Work { RECEIVE, SEND, COMMIT }
+
+    @Test
+    @Timeout(20)
+    public void testReceiveFailsWhenConnectionDropsDuringDeclare() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+            MessageConsumer consumer = session.createConsumer(session.createQueue("myQueue"));
+
+            testPeer.expectDeclareButDoNotRespond();
+            testPeer.dropAfterLastHandler();
+
+            assertThrows(JMSException.class, () -> consumer.receive(3000));
+
+            testPeer.waitForAllHandlersToComplete(1000);
+            connection.close();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Work.class)
+    @Timeout(20)
+    public void testSessionEndedDuringTransactionControlUnblocksWork(Work work) throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+            MessageConsumer consumer = session.createConsumer(queue);
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            if (work == Work.COMMIT) {
+                Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+                testPeer.expectDeclare(txnId);
+                expectTransactionalTransfer(testPeer, txnId);
+                producer.send(session.createMessage());
+                testPeer.expectDischargeButDoNotRespond(txnId, false);
+            } else {
+                testPeer.expectDeclareButDoNotRespond();
+            }
+            testPeer.remotelyEndLastOpenedSession(true);
+
+            // The work either fails or is dropped with the transaction, so the commit always fails.
+            assertThrows(JMSException.class, () -> {
+                if (work == Work.RECEIVE) {
+                    consumer.receive(3000);
+                } else if (work == Work.SEND) {
+                    producer.send(session.createMessage());
+                }
+                session.commit();
+            });
+
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testCommitRollsBackAfterReleasedSend() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+            MessageConsumer consumer = session.createConsumer(queue);
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId1);
+            testPeer.expectDisposition(true, acceptedIn(txnId1));
+            assertNotNull(consumer.receive(3000));
+
+            // The outcome of the send arrives after the call to commit.
+            expectTransactionalTransfer(testPeer, txnId1, new Released(), 200);
+            testPeer.expectDischarge(txnId1, true);
+            producer.send(session.createMessage());
+            assertThrows(TransactionRolledBackException.class, session::commit);
+
+            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
+            testPeer.expectDeclare(txnId2);
+            expectTransactionalTransfer(testPeer, txnId2, new Accepted(), 200);
+            testPeer.expectDischarge(txnId2, false);
+            producer.send(session.createMessage());
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testCommitSucceedsAfterReleasedSendToTopic() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(session.createTopic("myTopic"));
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId, new Released(), 0);
+            testPeer.expectDischarge(txnId, false);
+            producer.send(session.createMessage());
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testCommitSucceedsAfterSendThatThrew() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer, "?jms.forceSyncSend=true");
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(session.createQueue("myQueue"));
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId, new Released(), 0);
+            assertThrows(JMSException.class, () -> producer.send(session.createMessage()));
+
+            testPeer.expectDischarge(txnId, false);
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testCommitRollsBackWhenSendHasNoOutcomeInTime() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            JmsConnection connection = (JmsConnection) testFixture.establishConnecton(testPeer);
+            connection.setRequestTimeout(1000);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(session.createQueue("myQueue"));
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId, null, 0);
+            testPeer.expectDischarge(txnId, true);
+            producer.send(session.createMessage());
+            assertThrows(TransactionRolledBackException.class, session::commit);
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testCoordinatorClosedWhileCommitWaitsForSend() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(session.createQueue("myQueue"));
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId, null, 0);
+            testPeer.remotelyCloseLastCoordinatorLink(true, true, TransactionError.TRANSACTION_ROLLBACK, "Rolled back", 500);
+            // The next transaction attaches a new link.
+            testPeer.expectCoordinatorAttach();
+            producer.send(session.createMessage());
+            assertThrows(TransactionRolledBackException.class, session::commit);
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testTransactionCommitTimesOutAndNextDeclareTimesOut() throws Exception {
         try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
             JmsConnection connection = (JmsConnection) testFixture.establishConnecton(testPeer);
             connection.setRequestTimeout(500);
@@ -1493,91 +1890,44 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            testPeer.expectDeclare(txnId1);
-
-            // Expect discharge and don't respond so that the request timeout kicks in
-            // Expect pipelined declare and don't response so that the request timeout kicks in.
-            // The commit operation should throw a timed out exception at that point.
-            testPeer.expectDischargeButDoNotRespond(txnId1, false);
-            testPeer.expectDeclareButDoNotRespond();
-
-            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
-
-            // After the pipelined operations both time out, the session should attempt to
-            // recover by creating a new TX, then on close the session should roll it back
-            testPeer.expectDeclare(txnId2);
-            testPeer.expectDischarge(txnId2, true);
-
-            try {
-                session.commit();
-                fail("Should have timed out waiting for declare.");
-            } catch (JmsOperationTimedOutException jmsEx) {
-            } catch (Throwable error) {
-                fail("Should have caught an timed out exception:");
-                LOG.error("Caught -> ", error);
-            }
-
-            testPeer.expectClose();
-            connection.close();
-
-            testPeer.waitForAllHandlersToComplete(1000);
-        }
-    }
-
-    @Test
-    @Timeout(20)
-    public void testRollbackWithNoResponseForSuspendConsumer() throws Exception {
-        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
-            Connection connection = testFixture.establishConnecton(testPeer, "?amqp.drainTimeout=1000");
-            connection.start();
-
-            testPeer.expectBegin();
-            testPeer.expectCoordinatorAttach();
-
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
-            testPeer.expectReceiverAttach();
-            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
 
-            // Then expect a *settled* TransactionalState disposition for the message once received by the consumer
-            TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
-            stateMatcher.withTxnId(equalTo(txnId));
-            stateMatcher.withOutcome(new AcceptedMatcher());
+            Binary txnId1 = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            Binary txnId2 = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
+            testPeer.expectDeclare(txnId1);
+            expectTransactionalTransfer(testPeer, txnId1);
 
-            testPeer.expectDisposition(true, stateMatcher);
+            producer.send(session.createMessage());
 
-            // Read one so we try to suspend on rollback
-            MessageConsumer messageConsumer = session.createConsumer(queue);
-            Message receivedMessage = messageConsumer.receive(3000);
-
-            assertNotNull(receivedMessage);
-            assertTrue(receivedMessage instanceof TextMessage);
-
-            // Expect the consumer to be 'stopped' prior to rollback by issuing a 'drain'
-            testPeer.expectLinkFlow(true, false, greaterThan(UnsignedInteger.ZERO));
-
-            // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
-            // and reply with accepted and settled disposition to indicate the rollback succeeded
-            testPeer.expectDischarge(txnId, true);
-
-            // Then expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
-            testPeer.expectDeclare(txnId);
-            testPeer.expectDischarge(txnId, true);
+            testPeer.expectDischargeButDoNotRespond(txnId1, false);
 
             try {
-                session.rollback();
-                fail("Should throw a timed out exception");
-            } catch (JmsOperationTimedOutException jmsEx) {}
+                session.commit();
+                fail("Should have timed out waiting for discharge.");
+            } catch (JmsOperationTimedOutException jmsEx) {
+            }
+
+            // The declare of the next transaction times out too, which drops the send.
+            testPeer.expectDeclareButDoNotRespond();
+
+            producer.send(session.createMessage());
+
+            try {
+                session.commit();
+                fail("Commit operation should have failed.");
+            } catch (TransactionRolledBackException jmsTxRb) {
+            }
+
+            testPeer.expectDeclare(txnId2);
+            expectTransactionalTransfer(testPeer, txnId2);
+            testPeer.expectDischarge(txnId2, false);
+
+            producer.send(session.createMessage());
+            session.commit();
 
             testPeer.expectClose();
             connection.close();
@@ -1598,13 +1948,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
-            TransferPayloadCompositeMatcher declareMatcher = new TransferPayloadCompositeMatcher();
-            declareMatcher.setMessageContentMatcher(new EncodedAmqpValueMatcher(new Declare()));
-            testPeer.expectTransfer(declareMatcher, nullValue(), new Declared().setTxnId(txnId), true);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
@@ -1617,8 +1960,11 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, amqpValueNullContent,
                 messageCount, false, false, equalTo(UnsignedInteger.valueOf(JmsDefaultPrefetchPolicy.DEFAULT_QUEUE_PREFETCH)), 1, false, true);
 
+            Binary txnId = new Binary(new byte[]{ (byte) 1, (byte) 2, (byte) 3, (byte) 4});
+            testPeer.expectDeclare(txnId);
+
             for (int i = 1; i <= messageCount; i++) {
-                // Then expect an *settled* TransactionalState disposition for each message once received by the consumer
+                // Then expect a *settled* TransactionalState disposition for each message once received by the consumer
                 TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
                 stateMatcher.withTxnId(equalTo(txnId));
                 stateMatcher.withOutcome(new AcceptedMatcher());
@@ -1664,12 +2010,6 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             txnIdDeque.offer(new Binary(new byte[]{ (byte) 2, (byte) 4, (byte) 6, (byte) 8}));
             txnIdDeque.offer(new Binary(new byte[]{ (byte) 5, (byte) 4, (byte) 3, (byte) 2}));
 
-            // First expect an unsettled 'declare' transfer to the txn coordinator, and
-            // reply with a declared disposition state containing the txnId.
-            Binary txnId = txnIdDeque.removeFirst();
-            txnIdDeque.addLast(txnId);
-            testPeer.expectDeclare(txnId);
-
             Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
             Queue queue = session.createQueue("myQueue");
 
@@ -1685,7 +2025,12 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             MessageConsumer consumer = session.createConsumer(queue);
 
             for (int i = 0; i < messageCount; i++) {
-                // Then expect an *settled* TransactionalState disposition for each message once received by the consumer
+                // Each acknowledgement declares a new transaction.
+                Binary txnId = txnIdDeque.removeFirst();
+                txnIdDeque.addLast(txnId);
+                testPeer.expectDeclare(txnId);
+
+                // Then expect a *settled* TransactionalState disposition for each message once received by the consumer
                 TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
                 stateMatcher.withTxnId(equalTo(txnId));
                 stateMatcher.withOutcome(new AcceptedMatcher());
@@ -1700,17 +2045,9 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
                 // and reply with accepted and settled disposition to indicate the commit succeeded
                 testPeer.expectDischarge(txnId, false);
 
-                // Expect the next transaction to start.
-                txnId = txnIdDeque.removeFirst();
-                txnIdDeque.addLast(txnId);
-                testPeer.expectDeclare(txnId);
-
                 session.commit();
             }
 
-            // Expect an unsettled 'discharge' transfer to the txn coordinator containing the txnId,
-            // and reply with accepted and settled disposition to indicate the rollback succeeded
-            testPeer.expectDischarge(txnId, true);
             testPeer.expectEnd();
 
             session.close();
@@ -1739,6 +2076,12 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
 
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
             // Expect declare, reply declared but without a txn-id, which is illegal.
             testPeer.expectDeclare(null);
 
@@ -1749,7 +2092,7 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
             testPeer.setSuppressReadExceptionOnClose(true);
 
             try {
-                connection.createSession(true, Session.SESSION_TRANSACTED);
+                producer.send(session.createMessage());
                 fail("expected exception to be thrown");
             } catch (JMSException e) {
                 // Expected
@@ -1795,14 +2138,13 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             testPeer.expectBegin();
             testPeer.expectCoordinatorAttach();
-            testPeer.expectDeclare(txnId);
             testPeer.expectReceiverAttach();
             testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+            testPeer.expectDeclare(txnId);
             testPeer.expectDisposition(true, dispositionStateMatcher);
             testPeer.expectSenderAttach();
             testPeer.expectTransfer(messageMatcher, transferStateMatcher, transferTxnOutcome, true);
             testPeer.expectDischarge(txnId, false);
-            testPeer.expectDeclare(txnId);
 
             // Test that consumer onMessage delivery and a send within the listener are
             // both included into the same transaction prior to the commit in the listener.
@@ -1820,11 +2162,252 @@ public class TransactionsIntegrationTest extends QpidJmsTestCase {
 
             testPeer.waitForAllHandlersToComplete(1000);
 
-            testPeer.expectDischarge(txnId, true);
             testPeer.expectClose();
             connection.close();
 
             testPeer.waitForAllHandlersToComplete(1000);
         }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testCommitAndRollbackWithoutWorkSendNothing() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            session.commit();
+            session.rollback();
+            session.commit();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
+            testPeer.expectDischarge(txnId, false);
+
+            producer.send(session.createMessage());
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testFirstAcknowledgementDeclaresTransaction() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+
+            MessageConsumer consumer = session.createConsumer(queue);
+
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId);
+            testPeer.expectDisposition(true, acceptedIn(txnId));
+
+            assertNotNull(consumer.receive(3000));
+
+            testPeer.expectDischarge(txnId, false);
+
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testFirstAcknowledgementWaitsForDeclare() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+
+            MessageConsumer consumer = session.createConsumer(queue);
+
+            // The disposition goes out before the sender attach that follows the receive.
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId, 500);
+            testPeer.expectDisposition(true, acceptedIn(txnId));
+            testPeer.expectSenderAttach();
+            expectTransactionalTransfer(testPeer, txnId);
+            testPeer.expectDischarge(txnId, false);
+
+            assertNotNull(consumer.receive(3000));
+            MessageProducer producer = session.createProducer(queue);
+            producer.send(session.createMessage());
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testConsumerClosedBeforeDeclareReplyDefersDetachUntilCommit() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            final int prefetch = 100;
+            Connection connection = testFixture.establishConnecton(testPeer, "jms.prefetchPolicy.all=" + prefetch);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.expectReceiverAttach();
+            testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"), 1);
+
+            MessageConsumer consumer = session.createConsumer(queue);
+
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectDeclare(txnId, 1000);
+            testPeer.expectLinkFlow(true, true, equalTo(UnsignedInteger.valueOf(prefetch - 1)));
+            testPeer.expectDisposition(true, acceptedIn(txnId));
+
+            // The acknowledgement in receive() waits for the declare reply, while the
+            // consumer is closed from another thread.
+            AtomicReference<Message> received = new AtomicReference<>();
+            Thread receiver = new Thread(() -> {
+                try {
+                    received.set(consumer.receive(3000));
+                } catch (JMSException e) {
+                    LOG.warn("Receive failed", e);
+                }
+            });
+            receiver.start();
+            Thread.sleep(300);
+
+            consumer.close();
+            receiver.join(5000);
+            assertNotNull(received.get());
+
+            testPeer.waitForAllHandlersToComplete(1000);
+
+            testPeer.expectDischarge(txnId, false);
+            testPeer.expectDetach(true, true, true);
+
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testSendAfterCoordinatorLinkClosedWithoutWorkDeclaresOnNewLink() throws Exception {
+        try (TestAmqpPeer testPeer = new TestAmqpPeer();) {
+            Connection connection = testFixture.establishConnecton(testPeer);
+            connection.start();
+
+            testPeer.expectBegin();
+            testPeer.expectCoordinatorAttach();
+            testPeer.remotelyCloseLastCoordinatorLink();
+
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Queue queue = session.createQueue("myQueue");
+
+            testPeer.waitForAllHandlersToComplete(2000);
+
+            testPeer.expectSenderAttach();
+            MessageProducer producer = session.createProducer(queue);
+
+            // The transaction has no work, so it is not in doubt.
+            Binary txnId = new Binary(new byte[]{ (byte) 5, (byte) 6, (byte) 7, (byte) 8});
+            testPeer.expectCoordinatorAttach();
+            testPeer.expectDeclare(txnId);
+            expectTransactionalTransfer(testPeer, txnId);
+            testPeer.expectDischarge(txnId, false);
+
+            producer.send(session.createMessage());
+            session.commit();
+
+            testPeer.expectClose();
+            connection.close();
+
+            testPeer.waitForAllHandlersToComplete(1000);
+        }
+    }
+
+    private static void expectTransactionalTransfer(TestAmqpPeer testPeer, Binary txnId) {
+        expectTransactionalTransfer(testPeer, txnId, new Accepted(), 0);
+    }
+
+    private static void expectTransactionalTransfer(TestAmqpPeer testPeer, Binary txnId, ListDescribedType outcome, long outcomeDelay) {
+        TransferPayloadCompositeMatcher messageMatcher = new TransferPayloadCompositeMatcher();
+        messageMatcher.setHeadersMatcher(new MessageHeaderSectionMatcher(true));
+        messageMatcher.setMessageAnnotationsMatcher(new MessageAnnotationsSectionMatcher(true));
+
+        TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
+        stateMatcher.withTxnId(equalTo(txnId));
+        stateMatcher.withOutcome(nullValue());
+
+        TransactionalState txState = new TransactionalState();
+        txState.setTxnId(txnId);
+        txState.setOutcome(outcome);
+
+        testPeer.expectTransfer(messageMatcher, stateMatcher, false, outcome != null, txState, true, 0, outcomeDelay);
+    }
+
+    private static Session createTransactedSession(TestAmqpPeer testPeer, Connection connection) throws Exception {
+        testPeer.expectBegin();
+        testPeer.expectCoordinatorAttach();
+        return connection.createSession(true, Session.SESSION_TRANSACTED);
+    }
+
+    private static void expectReceiverWithMessages(TestAmqpPeer testPeer, int messageCount) throws Exception {
+        testPeer.expectReceiverAttach();
+        testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
+                                                   messageCount, false, false, greaterThan(UnsignedInteger.ZERO), 1, false, true);
+    }
+
+    private static TransactionalStateMatcher acceptedIn(Binary txnId) {
+        TransactionalStateMatcher stateMatcher = new TransactionalStateMatcher();
+        stateMatcher.withTxnId(equalTo(txnId));
+        stateMatcher.withOutcome(new AcceptedMatcher());
+        return stateMatcher;
     }
 }
