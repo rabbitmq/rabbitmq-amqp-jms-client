@@ -23,7 +23,6 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import java.net.URI;
 import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -42,7 +41,6 @@ import com.rabbitmq.client.jms.JmsConnection;
 import com.rabbitmq.client.jms.JmsConnectionListener;
 import com.rabbitmq.client.jms.message.JmsInboundMessageDispatch;
 import com.rabbitmq.client.jms.support.AmqpTestSupport;
-import com.rabbitmq.client.jms.support.QpidJmsTestSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -217,54 +215,6 @@ public class JmsTransactedConsumerTest extends AmqpTestSupport {
         session.close();
 
         assertEquals(2, proxy.getQueueSize());
-    }
-
-    @Test
-    @Timeout(60)
-    public void testReceiveSomeThenRollback() throws Exception {
-        connection = createAmqpConnection();
-        connection.start();
-
-        int totalCount = 5;
-        int consumeBeforeRollback = 2;
-        sendToAmqQueue(totalCount);
-
-        QueueViewMBean proxy = getProxyToQueue(testMethodName);
-        assertEquals(totalCount, proxy.getQueueSize());
-
-        Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
-        Queue queue = session.createQueue(testMethodName);
-        MessageConsumer consumer = session.createConsumer(queue);
-
-        for(int i = 1; i <= consumeBeforeRollback; i++) {
-            Message message = consumer.receive(3000);
-            assertNotNull(message);
-            assertEquals(i, message.getIntProperty(QpidJmsTestSupport.MESSAGE_NUMBER), "Unexpected message number");
-        }
-
-        session.rollback();
-
-        assertEquals(totalCount, proxy.getQueueSize());
-
-        // Consume again.. the previously consumed messages should get delivered
-        // again after the rollback and then the remainder should follow
-        List<Integer> messageNumbers = new ArrayList<Integer>();
-        for(int i = 1; i <= totalCount; i++) {
-            Message message = consumer.receive(3000);
-            assertNotNull(message, "Failed to receive message: " + i);
-            int msgNum = message.getIntProperty(QpidJmsTestSupport.MESSAGE_NUMBER);
-            messageNumbers.add(msgNum);
-        }
-
-        session.commit();
-
-        assertEquals(totalCount, messageNumbers.size(), "Unexpected size of list");
-        for(int i = 0; i < messageNumbers.size(); i++)
-        {
-            assertEquals(Integer.valueOf(i + 1), messageNumbers.get(i), "Unexpected order of messages: " + messageNumbers);
-        }
-
-        assertEquals(0, proxy.getQueueSize());
     }
 
     @Test

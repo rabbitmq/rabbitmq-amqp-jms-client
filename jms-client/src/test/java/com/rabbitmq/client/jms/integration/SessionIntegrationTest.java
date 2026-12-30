@@ -2477,12 +2477,17 @@ public class SessionIntegrationTest extends QpidJmsTestCase {
             testPeer.expectReceiverAttach();
             testPeer.expectLinkFlowRespondWithTransfer(null, null, null, null, new AmqpValueDescribedType("content"),
                                                        2, false, false, notNullValue(UnsignedInteger.class), 1, false, true);
-            testPeer.remotelyReleaseDelivery(1);
             MessageConsumer consumer = session.createConsumer(queue);
             assertNotNull(consumer.receive(3000));
             assertNotNull(consumer.receive(3000));
 
-            // The client has handled the release once it gets the reply to the attach.
+            // The peer releases the first message only after the client has received it,
+            // because the client does not deliver a message that is already released.
+            testPeer.expectSenderAttach();
+            testPeer.remotelyReleaseDelivery(1);
+            session.createProducer(queue);
+
+            // The client has handled the release once it gets the reply to the next attach.
             testPeer.expectSenderAttach();
             session.createProducer(queue);
 
